@@ -30,8 +30,8 @@ type rtpSpec struct {
 var rtpSpecs = map[string]rtpSpec{
 	"rtp_open": {
 		minArgs: 0, maxArgs: 1,
-		options: []string{"ip", "port", "codecs", "ptime", "dtmf_pt"},
-		usage:   "rtp = rtp_open()  или  rtp = rtp_open(sdp_offer)  или  rtp = rtp_open(codecs = \"PCMA,telephone-event\", ptime = 20)",
+		options: []string{"ip", "port", "codecs", "ptime", "dtmf_pt", "srtp", "dtls_setup", "offer"},
+		usage:   "rtp = rtp_open()  или  rtp = rtp_open(sdp_offer)  или  rtp = rtp_open(codecs = \"PCMA,telephone-event\", ptime = 20, srtp = \"sdes\" | \"dtls\", dtls_setup = \"actpass\")  или  rtp = rtp_open(srtp = \"sdes\", offer = offer_2)",
 	},
 	"rtp_start": {
 		minArgs: 2, maxArgs: 2,
@@ -299,7 +299,25 @@ func (executor *Executor) rtpOpen(label string, cmd Command, options map[string]
 		"sdp":  session.Offer(),
 	})
 
-	executor.tracef("[%s] rtp_open: сеанс %s, UDP %s:%d", label, session.ID(), session.IP(), session.Port())
+	srtpNote := ""
+
+	switch opts.SRTP {
+	case rtp.SRTPModeSDES:
+		srtpNote = ", SRTP sdes " + rtp.SRTPSuite
+
+		if opts.AnswerTo != "" {
+			srtpNote += " (ответ на offer: тег из offer, свой ключ)"
+		}
+	case rtp.SRTPModeDTLS:
+		setup := opts.DTLSSetup
+		if setup == "" {
+			setup = rtp.SetupActPass
+		}
+
+		srtpNote = ", SRTP dtls " + rtp.SRTPSuite + ", a=setup:" + setup
+	}
+
+	executor.tracef("[%s] rtp_open: сеанс %s, UDP %s:%d%s", label, session.ID(), session.IP(), session.Port(), srtpNote)
 
 	if cmd.VarName != "" {
 		executor.exprParser.vars.Set(cmd.VarName, string(handle))
@@ -337,6 +355,43 @@ func openOptionsFrom(options map[string]string) (rtp.OpenOptions, error) {
 		}
 
 		opts.DTMFPT = pt
+	}
+
+	if v, ok := options["srtp"]; ok {
+		// sdes: свой ключ уходит в offer строкой a=crypto, ключ удалённой стороны берётся из её SDP в rtp_start;
+		// dtls: в offer a=fingerprint и a=setup, ключи выводятся из DTLS-хэндшейка после rtp_start
+		if v != rtp.SRTPModeSDES && v != rtp.SRTPModeDTLS {
+			return opts, fmt.Errorf("srtp: поддерживаются %q (SDES) и %q (DTLS-SRTP), оба %s, получено %q",
+				rtp.SRTPModeSDES, rtp.SRTPModeDTLS, rtp.SRTPSuite, v)
+		}
+
+		opts.SRTP = v
+	}
+
+	if v, ok := options["offer"]; ok {
+		// offer удалённой стороны (например, sdp_offer от MM): тестер отвечает на него с шифрованием —
+		// a=crypto с тегом строки AES_CM_128_HMAC_SHA1_80 из offer и своим ключом
+		if opts.SRTP != rtp.SRTPModeSDES {
+			return opts, fmt.Errorf("offer задаётся только вместе с srtp = %q", rtp.SRTPModeSDES)
+		}
+
+		if v == "" {
+			return opts, fmt.Errorf("offer: пустой SDP")
+		}
+
+		opts.AnswerTo = v
+	}
+
+	if v, ok := options["dtls_setup"]; ok {
+		if opts.SRTP != rtp.SRTPModeDTLS {
+			return opts, fmt.Errorf("dtls_setup задаётся только вместе с srtp = %q", rtp.SRTPModeDTLS)
+		}
+
+		if !rtp.ValidSetup(v) {
+			return opts, fmt.Errorf("dtls_setup: %q, допустимо %s, %s или %s", v, rtp.SetupActPass, rtp.SetupActive, rtp.SetupPassive)
+		}
+
+		opts.DTLSSetup = v
 	}
 
 	if v, ok := options["codecs"]; ok {
@@ -405,7 +460,8 @@ func (executor *Executor) rtpStart(label string, cmd Command, options map[string
 	}
 
 	stats := session.Stats()
-	executor.tracef("[%s] rtp_start: сеанс %s, %s, %s → %s%s", label, session.ID(), stats.Codec, stats.Local, stats.Remote, startNotes(start, session.RecordPath()))
+	executor.tracef("[%s] rtp_start: сеанс %s, %s, %s → %s%s%s", label, session.ID(), stats.Codec, stats.Local, stats.Remote,
+		srtpStartNote(session), startNotes(start, session.RecordPath()))
 
 	return nil
 }
@@ -480,6 +536,24 @@ func startNotes(start rtp.StartOptions, recordPath string) string {
 	return " (" + strings.Join(notes, ", ") + ")"
 }
 
+// srtpStartNote описывает шифрование потока для строки rtp_start
+func srtpStartNote(session *rtp.Session) string {
+	profile, rxTag, ignored := session.SRTPInfo()
+
+	if stats := session.Stats(); stats.SRTPKeying == rtp.SRTPModeDTLS {
+		return fmt.Sprintf(", SRTP DTLS: роль %s, хэндшейк идёт в фоне, RTP пойдёт после него", stats.DTLSRole)
+	}
+
+	switch {
+	case profile != "":
+		return fmt.Sprintf(", SRTP %s (ключ удалённой стороны: a=crypto тег %d)", profile, rxTag)
+	case ignored:
+		return ", без шифрования: в SDP удалённой стороны есть a=crypto, но rtp_open был без srtp"
+	}
+
+	return ""
+}
+
 // rtpFinish выполняет rtp_stats и rtp_stop: пишет итоги в лог и, если задана переменная, сохраняет их JSON
 func (executor *Executor) rtpFinish(label string, cmd Command) error {
 	session, err := executor.rtpSession(cmd.RTPArgs[0])
@@ -496,7 +570,7 @@ func (executor *Executor) rtpFinish(label string, cmd Command) error {
 	}
 
 	executor.tracef("[%s] %s: сеанс %s, отправлено %d, принято %d, потеряно %d (%.1f%%), джиттер %.2f мс%s",
-		label, cmd.RTPOp, session.ID(), stats.SentPackets, stats.ReceivedPackets, stats.LostPackets, stats.LossPercent, stats.JitterMs, dtmfSummary(stats)+sourcesSummary(stats))
+		label, cmd.RTPOp, session.ID(), stats.SentPackets, stats.ReceivedPackets, stats.LostPackets, stats.LossPercent, stats.JitterMs, dtmfSummary(stats)+sourcesSummary(stats)+srtpSummary(stats))
 
 	if cmd.RTPOp == "rtp_stop" {
 		executor.noteFinal(session.ID(), stats)
@@ -533,6 +607,28 @@ func sourcesSummary(stats rtp.Stats) string {
 	}
 
 	return ", " + strings.Join(parts, ", ")
+}
+
+// srtpSummary добавляет в строку итогов счётчики SRTP, если поток шифрованный
+func srtpSummary(stats rtp.Stats) string {
+	if stats.SRTPKeying == rtp.SRTPModeDTLS {
+		if stats.DTLSError != "" {
+			return fmt.Sprintf(", SRTP DTLS (%s) не установлен: %s; не расшифровано %d", stats.DTLSRole, stats.DTLSError, stats.SRTPFailedPackets)
+		}
+
+		if stats.SRTP == "" {
+			return fmt.Sprintf(", SRTP DTLS (%s): хэндшейк не закончился", stats.DTLSRole)
+		}
+
+		return fmt.Sprintf(", SRTP %s по DTLS (%s, хэндшейк %.1f мс): расшифровано %d, не расшифровано %d",
+			stats.SRTP, stats.DTLSRole, stats.DTLSHandshakeMs, stats.SRTPReceivedPackets, stats.SRTPFailedPackets)
+	}
+
+	if stats.SRTP == "" {
+		return ""
+	}
+
+	return fmt.Sprintf(", SRTP %s: расшифровано %d, не расшифровано %d", stats.SRTP, stats.SRTPReceivedPackets, stats.SRTPFailedPackets)
 }
 
 // dtmfSummary добавляет в строку итогов цифры, если они были

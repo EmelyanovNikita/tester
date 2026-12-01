@@ -337,6 +337,7 @@ func TestRTPExecutionErrors(t *testing.T) {
 		{"неизвестный кодек", "r = rtp_open(codecs = \"opus\")\n", "не поддерживается"},
 		{"пустые кодеки", "r = rtp_open(codecs = \",\")\n", "пустой список"},
 		{"ptime", "r = rtp_open(ptime = 5000)\n", "ptime"},
+		{"srtp неизвестный", "r = rtp_open(srtp = \"on\")\n", "srtp: поддерживаются"},
 		{"sdp и параметры вместе", "o = \"v=0\\r\\nm=audio 22600 RTP/AVP 0\\r\\n\"\nr = rtp_open(o, ptime = 20)\n", "нельзя сочетать"},
 		{"sdp без audio", "o = \"v=0\\r\\n\"\nr = rtp_open(o)\n", "нет раздела m=audio"},
 		{"ответ без кодека", "r = rtp_open()\nans = \"v=0\\r\\nc=IN IP4 127.0.0.1\\r\\nm=audio 4000 RTP/AVP 97\\r\\na=rtpmap:97 opus/48000/2\\r\\n\"\nrtp_start(r, ans)\n", "нет поддерживаемого кодека"},

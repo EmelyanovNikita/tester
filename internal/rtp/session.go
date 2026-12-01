@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pion/srtp/v3"
+
 	"tester_mm/internal/sdp"
 )
 
@@ -99,6 +101,15 @@ type OpenOptions struct {
 	DTMFPT int     // payload type telephone-event в SDP; 0 — DefaultDTMFPT
 	PTime  int     // мс; 0 — DefaultPTime
 	Offer  string  // готовый SDP вместо собранного (порт и адрес в нём должны совпадать с IP и Port)
+	// SRTP: "" — обычный RTP; "sdes" — SRTP AES_CM_128_HMAC_SHA1_80, свой ключ уходит в offer строкой a=crypto;
+	// "dtls" — DTLS-SRTP: в offer a=fingerprint своего сертификата и a=setup, ключи выводятся из DTLS-хэндшейка
+	SRTP string
+	// DTLSSetup — свой a=setup при SRTP "dtls": actpass (по умолчанию), active или passive
+	DTLSSetup string
+	// AnswerTo — SDP-offer удалённой стороны, на который тестер отвечает (только при SRTP "sdes").
+	// Тогда в своём SDP a=crypto идёт с тегом строки AES_CM_128_HMAC_SHA1_80 из этого offer и со своим ключом.
+	// Пусто — тестер сам предлагает a=crypto с тегом 1.
+	AnswerTo string
 }
 
 var sessionCounter atomic.Uint64
@@ -126,6 +137,66 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 	codecs := opts.Codecs
 	if len(codecs) == 0 {
 		codecs = DefaultOffer
+	}
+
+	var (
+		srtpKey string
+		dtlsS   *dtlsSession
+		localFP string
+	)
+
+	if opts.SRTP != SRTPModeDTLS && opts.DTLSSetup != "" {
+		return nil, errors.New("rtp: dtls_setup задаётся только вместе с srtp = \"dtls\"")
+	}
+
+	if opts.AnswerTo != "" && opts.SRTP != SRTPModeSDES {
+		return nil, errors.New("rtp: offer задаётся только вместе с srtp = \"sdes\" (ответ без шифрования — rtp_open без srtp)")
+	}
+
+	// тег своей строки a=crypto: при своём offer — 1, при ответе — тег выбранной строки из offer
+	cryptoTag := sdesTag
+
+	switch opts.SRTP {
+	case "":
+	case SRTPModeSDES:
+		if opts.Offer != "" {
+			return nil, errors.New("rtp: srtp нельзя сочетать с готовым SDP")
+		}
+
+		var err error
+
+		if opts.AnswerTo != "" {
+			if cryptoTag, err = answerCryptoTag(opts.AnswerTo); err != nil {
+				return nil, err
+			}
+		}
+
+		if srtpKey, err = GenSDESKey(); err != nil {
+			return nil, err
+		}
+	case SRTPModeDTLS:
+		if opts.Offer != "" {
+			return nil, errors.New("rtp: srtp нельзя сочетать с готовым SDP")
+		}
+
+		setup := opts.DTLSSetup
+		if setup == "" {
+			setup = SetupActPass
+		}
+
+		if !ValidSetup(setup) {
+			return nil, fmt.Errorf("rtp: dtls_setup: %q, допустимо %s, %s или %s", setup, SetupActPass, SetupActive, SetupPassive)
+		}
+
+		var err error
+
+		if _, localFP, err = DTLSCertificate(); err != nil {
+			return nil, err
+		}
+
+		dtlsS = &dtlsSession{setup: setup}
+	default:
+		return nil, fmt.Errorf("rtp: srtp: неизвестный режим %q (поддерживаются %q и %q)", opts.SRTP, SRTPModeSDES, SRTPModeDTLS)
 	}
 
 	var payloads []sdp.PayloadCodec
@@ -164,6 +235,8 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 		done:     make(chan struct{}),
 		dtmfJobs: make(chan *dtmfJob),
 		dtmfPT:   -1,
+		srtpKey:  srtpKey,
+		dtls:     dtlsS,
 	}
 
 	session.owner = f
@@ -175,7 +248,20 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 
 	session.offer = opts.Offer
 	if session.offer == "" {
-		session.offer = sdp.Offer{IP: ip, Port: session.port, Codecs: payloads, PTime: ptime}.String()
+		offer := sdp.Offer{IP: ip, Port: session.port, Codecs: payloads, PTime: ptime}
+
+		if srtpKey != "" {
+			offer.Crypto = []sdp.CryptoLine{{Tag: cryptoTag, Suite: SRTPSuite, KeyB64: srtpKey}}
+		}
+
+		if dtlsS != nil {
+			// a=crypto в DTLS-offer не кладём: MM при наличии a=crypto выбирает SDES и игнорирует fingerprint
+			offer.FingerprintAlgo = FingerprintAlgo
+			offer.Fingerprint = localFP
+			offer.Setup = dtlsS.setup
+		}
+
+		session.offer = offer.String()
 	}
 
 	return session, nil
@@ -332,6 +418,21 @@ type Stats struct {
 	OtherPayloadTypes   string `json:"other_payload_types"`
 	// BadPackets — датаграммы, не являющиеся RTP
 	BadPackets uint64 `json:"bad_packets"`
+
+	// SRTP — профиль шифрования (AES_CM_128_HMAC_SHA1_80) или пусто, если поток без шифрования.
+	// SRTPReceivedPackets — успешно расшифрованные датаграммы; SRTPFailedPackets — не прошедшие расшифровку
+	// или проверку подлинности (например, открытый RTP или чужой ключ): такие пакеты отбрасываются
+	SRTP                string `json:"srtp"`
+	SRTPReceivedPackets uint64 `json:"srtp_received_packets"`
+	SRTPFailedPackets   uint64 `json:"srtp_failed_packets"`
+	// SRTPKeying — способ обмена ключами: "sdes", "dtls" или пусто без SRTP.
+	// При DTLS поле srtp заполняется только после успешного хэндшейка
+	SRTPKeying string `json:"srtp_keying"`
+	// DTLSRole — роль тестера в DTLS-хэндшейке (client или server); DTLSHandshakeMs — длительность хэндшейка
+	// от rtp_start; DTLSError — причина, по которой хэндшейк не удался (пусто, если удался или ещё идёт)
+	DTLSRole        string  `json:"dtls_role"`
+	DTLSHandshakeMs float64 `json:"dtls_handshake_ms"`
+	DTLSError       string  `json:"dtls_error"`
 }
 
 // source — состояние приёма от одного SSRC
@@ -367,6 +468,18 @@ type Session struct {
 	final   Stats
 
 	offered []Codec // кодеки, которые сеанс сам предложил в rtp_open; пусто, если SDP задан готовым
+
+	// SRTP (SDES): srtpKey — свой ключ из offer (пусто — без шифрования); контексты создаются в Start.
+	// srtpTx используется только горутиной отправки, srtpRx — только горутиной приёма
+	srtpKey      string
+	srtpTx       *srtp.Context
+	srtpRx       *srtp.Context
+	srtpRxTag    int
+	remoteCrypto bool // удалённая сторона прислала a=crypto, а у нас SRTP выключен: поток идёт без шифрования
+
+	// DTLS-SRTP: nil, если srtp не "dtls". srtpTx/srtpRx при DTLS выставляет горутина хэндшейка до закрытия
+	// dtls.ready; горутины отправки и приёма читают их только после этого
+	dtls *dtlsSession
 
 	// заполняется в Start
 	codec      Codec
@@ -443,6 +556,31 @@ func (s *Session) Start(opts StartOptions) error {
 	}
 
 	dtmfPT := chooseEventPT(audio, codec)
+
+	var (
+		srtpTx, srtpRx *srtp.Context
+		rxCrypto       sdp.CryptoLine
+	)
+
+	if s.srtpKey != "" {
+		if srtpRx, rxCrypto, err = NewSRTPFromCrypto(audio.Crypto, SRTPSuite); err != nil {
+			return fmt.Errorf("rtp: %w", err)
+		}
+
+		if srtpTx, err = NewSRTPContext(s.srtpKey); err != nil {
+			return fmt.Errorf("rtp: свой ключ: %w", err)
+		}
+	}
+
+	if s.dtls != nil {
+		if audio.Fingerprint == "" {
+			return errors.New("rtp: dtls: в SDP удалённой стороны нет a=fingerprint")
+		}
+
+		if Fingerprint(nil, audio.FingerprintAlgo) == "" {
+			return fmt.Errorf("rtp: dtls: алгоритм a=fingerprint %q не поддерживается (нужен sha-256 или sha-1)", audio.FingerprintAlgo)
+		}
+	}
 
 	host := opts.Host
 	if host == "" {
@@ -534,8 +672,36 @@ func (s *Session) Start(opts StartOptions) error {
 		Remote: remote.String(),
 	}
 
+	s.srtpTx = srtpTx
+	s.srtpRx = srtpRx
+	s.remoteCrypto = srtpRx == nil && len(audio.Crypto) > 0
+
+	if srtpRx != nil {
+		s.stats.SRTP = SRTPSuite
+		s.stats.SRTPKeying = SRTPModeSDES
+		s.srtpRxTag = rxCrypto.Tag
+	}
+
+	if d := s.dtls; d != nil {
+		s.remoteCrypto = false
+		d.remoteAlgo = audio.FingerprintAlgo
+		d.remoteFP = audio.Fingerprint
+		d.client = dtlsIsClient(d.setup, audio.Setup)
+		d.pc = newDTLSPacketConn(s.conn)
+		d.ready = make(chan struct{})
+		d.finished = make(chan struct{})
+		s.stats.SRTPKeying = SRTPModeDTLS
+		s.stats.DTLSRole = d.role()
+	}
+
 	s.wg.Add(1)
 	go s.receiveLoop()
+
+	if s.dtls != nil {
+		// хэндшейк в фоне: rtp_start не ждёт его, иначе два сеанса одного сценария не смогли бы договориться друг с другом
+		s.wg.Add(1)
+		go s.runDTLS(remote)
+	}
 
 	if send {
 		s.wg.Add(1)
@@ -726,10 +892,30 @@ func (s *Session) SendDTMF(digits string, durationMs, gapMs, volume int) error {
 func (s *Session) sendLoop(loop *frameLoop) {
 	defer s.wg.Done()
 
+	if d := s.dtls; d != nil {
+		// RTP не отправляем, пока DTLS-хэндшейк не дал ключи; если хэндшейк не удался, не отправляем вовсе
+		select {
+		case <-d.ready:
+		case <-s.done:
+			return
+		}
+
+		if d.err != nil {
+			return
+		}
+	}
+
 	clockPerFrame := uint32(s.codec.ClockPerFrame(s.ptime))
 	payloadLen := len(loop.frames[0])
 	packet := make([]byte, headerLen+max(payloadLen, 4))
 	interval := time.Duration(s.ptime) * time.Millisecond
+
+	// при SRTP каждый пакет (и звук, и DTMF) шифруется одним tx-контекстом; к пакету добавляется HMAC-трейлер
+	var encrypted []byte
+
+	if s.srtpTx != nil {
+		encrypted = make([]byte, 0, len(packet)+srtpAuthTagLen)
+	}
 
 	header := Header{
 		PayloadType: s.audioPT,
@@ -783,14 +969,29 @@ func (s *Session) sendLoop(loop *frameLoop) {
 
 		header.put(packet)
 
-		if _, err := s.conn.WriteToUDP(packet[:headerLen+size], s.remote); err != nil {
+		out := packet[:headerLen+size]
+
+		if s.srtpTx != nil {
+			var err error
+
+			if encrypted, err = s.srtpTx.EncryptRTP(encrypted[:0], out, nil); err != nil {
+				// при исправном контексте не случается; пакет пропускаем, как неотправленный
+				out = nil
+			} else {
+				out = encrypted
+			}
+		}
+
+		if out == nil {
+			// пакет не зашифрован: не отправляем
+		} else if _, err := s.conn.WriteToUDP(out, s.remote); err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
 			// получатель может быть ещё не готов (ICMP): продолжаем, ошибки в счётчик не идут
 		} else {
 			s.sentPackets.Add(1)
-			s.sentBytes.Add(uint64(headerLen + size))
+			s.sentBytes.Add(uint64(len(out)))
 		}
 
 		header.Marker = false
@@ -829,8 +1030,17 @@ func (s *Session) receiveLoop() {
 
 	buf := make([]byte, 2048)
 
+	// при DTLS: SRTP-пакеты, пришедшие до окончания хэндшейка (сервер заканчивает его раньше клиента
+	// и сразу шлёт медиа), ждут ключей здесь вместе со временем прихода
+	type earlyPacket struct {
+		data    []byte
+		arrival time.Time
+	}
+
+	var early []earlyPacket
+
 	for {
-		n, _, err := s.conn.ReadFromUDP(buf)
+		n, from, err := s.conn.ReadFromUDP(buf)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -845,16 +1055,136 @@ func (s *Session) receiveLoop() {
 			continue
 		}
 
-		s.handlePacket(buf[:n], time.Now())
+		arrival := time.Now()
+
+		if d := s.dtls; d != nil {
+			// демультиплексор по RFC 7983: DTLS уходит в pion, RTP — дальше по обычному пути
+			if isDTLSPacket(buf[:n]) {
+				d.pc.deliver(buf[:n], from)
+				continue
+			}
+
+			if !d.keysReady() {
+				if len(early) < dtlsEarlyLen {
+					early = append(early, earlyPacket{append([]byte(nil), buf[:n]...), arrival})
+				}
+
+				continue
+			}
+
+			if d.err != nil {
+				// ключей нет: всё, что пришло, считается нерасшифрованным
+				s.countSRTPFailed()
+				continue
+			}
+
+			for _, p := range early {
+				s.handlePacket(p.data, p.arrival)
+			}
+
+			early = nil
+		}
+
+		s.handlePacket(buf[:n], arrival)
 	}
 }
 
-// handlePacket учитывает входящую датаграмму в статистике и записывает звук
+// runDTLS проводит DTLS-хэндшейк, выставляет SRTP-контексты сеанса и держит DTLS-соединение до остановки
+// сеанса (чтобы отвечать на повторы последнего пакета хэндшейка от удалённой стороны)
+func (s *Session) runDTLS(remote net.Addr) {
+	defer s.wg.Done()
+
+	d := s.dtls
+	defer close(d.finished)
+
+	began := time.Now()
+	conn, err := d.handshake(remote, s.done)
+	ms := round3(float64(time.Since(began).Microseconds()) / 1000)
+
+	s.mu.Lock()
+	d.err = err
+	d.handshakeMs = ms
+
+	if err == nil {
+		s.srtpTx = d.tx
+		s.srtpRx = d.rx
+		s.stats.SRTP = SRTPSuite
+		s.stats.DTLSHandshakeMs = ms
+	} else {
+		s.stats.DTLSError = err.Error()
+	}
+	s.mu.Unlock()
+
+	close(d.ready)
+
+	if conn == nil {
+		return
+	}
+
+	<-s.done
+	// close_notify уходит удалённой стороне, пока сокет сеанса ещё открыт
+	conn.Close()
+}
+
+// countSRTPFailed учитывает датаграмму, которую нечем расшифровать (DTLS-хэндшейк не удался)
+func (s *Session) countSRTPFailed() {
+	s.mu.Lock()
+	s.stats.SRTPFailedPackets++
+	s.mu.Unlock()
+}
+
+// DTLSResult ждёт окончания DTLS-хэндшейка не дольше timeout и возвращает его ошибку;
+// для сеанса без DTLS или ещё не запущенного — nil сразу
+func (s *Session) DTLSResult(timeout time.Duration) error {
+	s.mu.Lock()
+	d, started := s.dtls, s.started
+	s.mu.Unlock()
+
+	if d == nil || !started {
+		return nil
+	}
+
+	select {
+	case <-d.ready:
+		return d.err
+	case <-time.After(timeout):
+		return fmt.Errorf("dtls: хэндшейк не закончился за %v", timeout)
+	}
+}
+
+// SRTPInfo описывает шифрование потока для лога: профиль и тег строки a=crypto удалённой стороны
+// (пустой профиль — без шифрования); ignored — удалённая сторона прислала a=crypto, но у нас SRTP не включён
+func (s *Session) SRTPInfo() (profile string, rxTag int, ignored bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.stats.SRTP, s.srtpRxTag, s.remoteCrypto
+}
+
+// handlePacket учитывает входящую датаграмму в статистике и записывает звук.
+// При SRTP датаграмма сначала расшифровывается rx-контекстом (вызывается только из горутины приёма)
 func (s *Session) handlePacket(data []byte, arrival time.Time) {
-	header, payload, err := ParsePacket(data)
+	var srtpErr error
+
+	if s.srtpRx != nil {
+		// DecryptRTP проверяет HMAC и возвращает открытый RTP без 10-байтного трейлера
+		data, srtpErr = s.srtpRx.DecryptRTP(nil, data, nil)
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.srtpRx != nil {
+		if srtpErr != nil {
+			// не расшифровался (открытый RTP, чужой ключ, испорченный пакет): отбрасываем
+			s.stats.SRTPFailedPackets++
+			return
+		}
+
+		s.stats.SRTPReceivedPackets++
+	}
+
+	header, payload, err := ParsePacket(data)
 
 	if err != nil {
 		s.stats.BadPackets++
@@ -1109,9 +1439,18 @@ func (s *Session) Stop() Stats {
 	}
 
 	s.stopped = true
+	d := s.dtls
+	dtlsRunning := d != nil && s.started
 	s.mu.Unlock()
 
 	close(s.done)
+
+	if dtlsRunning {
+		// сначала даём горутине DTLS закрыть соединение (close_notify идёт через ещё открытый сокет)
+		<-d.finished
+		d.pc.Close()
+	}
+
 	s.conn.Close()
 	s.wg.Wait()
 

@@ -1,5 +1,6 @@
 // Package sdp разбирает и собирает ту часть SDP, которая нужна тестеру для RTP:
-// адрес и порт аудио и видео, список кодеков, fmtp, ptime, порт RTCP и направление.
+// адрес и порт аудио и видео, список кодеков, fmtp, ptime, порт RTCP, направление
+// и атрибуты SRTP (a=crypto для SDES, a=fingerprint и a=setup для DTLS-SRTP).
 package sdp
 
 import (
@@ -30,6 +31,20 @@ type Media struct {
 	Fmtp map[int]string
 	// RTCPPort — порт из a=rtcp (RFC 3605); 0, если строки нет (тогда RTCP идёт на Port+1)
 	RTCPPort int
+	// Crypto — строки a=crypto (SDES, RFC 4568) в порядке появления
+	Crypto []CryptoLine
+	// FingerprintAlgo и Fingerprint — из a=fingerprint:<algo> <hex> (DTLS-SRTP); пусто, если строки нет
+	FingerprintAlgo string
+	Fingerprint     string
+	// Setup — роль DTLS из a=setup (actpass, active, passive); пусто, если строки нет
+	Setup string
+}
+
+// CryptoLine — одна строка a=crypto:<tag> <suite> inline:<key>
+type CryptoLine struct {
+	Tag    int
+	Suite  string // например AES_CM_128_HMAC_SHA1_80
+	KeyB64 string // мастер-ключ и соль в base64, без lifetime и MKI
 }
 
 // Description — разобранный SDP
@@ -114,6 +129,17 @@ func Parse(text string) (*Description, error) {
 						current.RTCPPort = n
 					}
 				}
+			case name == "crypto" && current != nil:
+				if line, ok := parseCrypto(arg); ok {
+					current.Crypto = append(current.Crypto, line)
+				}
+			case name == "fingerprint" && current != nil:
+				if fields := strings.Fields(arg); len(fields) >= 2 {
+					current.FingerprintAlgo = fields[0]
+					current.Fingerprint = fields[1]
+				}
+			case name == "setup" && current != nil:
+				current.Setup = strings.TrimSpace(arg)
 			case name == "ptime" && current != nil:
 				if n, err := strconv.Atoi(strings.TrimSpace(arg)); err == nil && n > 0 {
 					current.PTime = n
@@ -195,6 +221,32 @@ func parseConnection(value string) string {
 	return addr
 }
 
+// parseCrypto разбирает "1 AES_CM_128_HMAC_SHA1_80 inline:<b64>[|lifetime][|MKI:len][ параметры сеанса]".
+// Ключ — текст после "inline:" до первого '|' или пробела; строки без тега, suite или inline: пропускаются.
+func parseCrypto(arg string) (CryptoLine, bool) {
+	fields := strings.Fields(arg)
+	if len(fields) < 3 {
+		return CryptoLine{}, false
+	}
+
+	tag, err := strconv.Atoi(fields[0])
+	if err != nil || tag < 0 {
+		return CryptoLine{}, false
+	}
+
+	params, ok := strings.CutPrefix(fields[2], "inline:")
+	if !ok {
+		return CryptoLine{}, false
+	}
+
+	key, _, _ := strings.Cut(params, "|")
+	if key == "" {
+		return CryptoLine{}, false
+	}
+
+	return CryptoLine{Tag: tag, Suite: fields[1], KeyB64: key}, true
+}
+
 // parseRtpmap разбирает "0 PCMU/8000" и "111 opus/48000/2"
 func parseRtpmap(arg string) (int, Codec, bool) {
 	ptText, rest, ok := strings.Cut(strings.TrimSpace(arg), " ")
@@ -263,6 +315,13 @@ type Offer struct {
 	Port   int
 	Codecs []PayloadCodec
 	PTime  int
+	// Crypto — строки a=crypto для SDES; m-строка при этом остаётся RTP/AVP (так же делает MM)
+	Crypto []CryptoLine
+	// FingerprintAlgo и Fingerprint — a=fingerprint:<algo> <hex> для DTLS-SRTP (RFC 8122); пусто — строки нет.
+	// Setup — a=setup:<роль> (actpass, active, passive); печатается только вместе с fingerprint
+	FingerprintAlgo string
+	Fingerprint     string
+	Setup           string
 }
 
 // String собирает SDP в формате с CRLF
@@ -295,6 +354,18 @@ func (offer Offer) String() string {
 
 	if offer.PTime > 0 {
 		fmt.Fprintf(&b, "a=ptime:%d\r\n", offer.PTime)
+	}
+
+	for _, c := range offer.Crypto {
+		fmt.Fprintf(&b, "a=crypto:%d %s inline:%s\r\n", c.Tag, c.Suite, c.KeyB64)
+	}
+
+	if offer.Fingerprint != "" {
+		fmt.Fprintf(&b, "a=fingerprint:%s %s\r\n", offer.FingerprintAlgo, offer.Fingerprint)
+
+		if offer.Setup != "" {
+			fmt.Fprintf(&b, "a=setup:%s\r\n", offer.Setup)
+		}
 	}
 
 	fmt.Fprintf(&b, "a=sendrecv\r\n")
