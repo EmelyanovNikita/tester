@@ -1,5 +1,5 @@
 # Отказ абонента B от шифрования при use-srtp="mandatory" в MSR.
-#   Плечо A — как в call_rtp.en (открытый RTP, тестер — offerer).
+#   Плечо A — тестер-offerer с SRTP (SDES): при mandatory MSR не примет плечо A без шифрования.
 #   Плечо B — ChannelAdd без SDP: MSR сам включает SDES, в offer MM есть a=crypto.
 #   Тестер отвечает БЕЗ шифрования (обычный rtp_open без srtp). При mandatory MSR отклоняет update-port,
 #   и MM должен вернуть ошибку на ChannelResource плеча B. Сценарий это и проверяет.
@@ -12,8 +12,8 @@
 # В work-network.xml MSR в <general> нужен use-srtp="mandatory".
 # Парсер .en не понимает комментарии в конце строки: только целые строки с #.
 
-# 1. Плечо A: открытый RTP
-rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20)
+# 1. Плечо A: SRTP (SDES) - при mandatory плечо A без шифрования MSR отклоняет
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes")
 resp = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, 0, "")
 
 channel_id_1 = resp.channel_id
