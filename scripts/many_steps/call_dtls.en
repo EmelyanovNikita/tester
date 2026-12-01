@@ -1,0 +1,95 @@
+# DTLS-SRTP-звонок (RFC 5763/5764, AES_CM_128_HMAC_SHA1_80) по образцу call_srtp.en.
+#   Оба плеча — offerer: каждое предлагает в ChannelAdd a=fingerprint своего сертификата и a=setup:actpass
+#   (без a=crypto: при a=crypto MM выбирает SDES). MM передаёт fingerprint и роль в MSR, MSR отвечает
+#   своим fingerprint и a=setup:passive, поэтому тестер — DTLS-клиент: после rtp_start он делает хэндшейк
+#   по тому же UDP-порту, что и RTP, и выводит ключи SRTP из DTLS. RTP идёт только после хэндшейка.
+#   m-строка в ответе MM остаётся RTP/AVP.
+# Звонок проваливается (fail), если плечо не перешло в SRTP по DTLS, мало расшифрованных пакетов,
+# есть пакеты, не прошедшие расшифровку, или теряется больше 5 пакетов.
+#
+# Один звонок:       ./tester -p config/config.json -s scripts/many_steps/call_dtls.en
+# Нагрузка:          ./tester -p config/config.json -s scripts/many_steps/call_dtls.en --cps 1 --calls 100
+#
+# В work-network.xml MSR в <general> нужен use-srtp="optional". В config.json тестера —
+# "rtp": {"ip": "<адрес тестера, доступный для MM>"}.
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+hold_seconds = 5
+
+# 1. Плечо A: свой RTP-порт и SDP-offer с a=fingerprint и a=setup:actpass
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "dtls")
+resp = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, 0, "")
+
+channel_id_1 = resp.channel_id
+context_id = resp.context_id
+answer_1 = resp.sdp_answer
+
+# 2. Плечо B: тоже offerer, сам предлагает DTLS в ChannelAdd в тот же контекст
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96, srtp = "dtls")
+resp = ChannelAdd(SESSION_ID, context_id, 0, true, rtp_b.sdp, 0, "")
+
+channel_id_2 = resp.channel_id
+answer_2 = resp.sdp_answer
+
+# 3. Обновляем оба канала
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_2, false, "", 0, "")
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_1, false, "", 0, "")
+
+# 4. Разговор: rtp_start запускает DTLS-хэндшейк с MSR, RTP пойдёт после него
+rtp_start(rtp_a, answer_1, tone = 440)
+rtp_start(rtp_b, answer_2, tone = 1000)
+
+sleep(hold_seconds)
+
+# 5. Итоги
+st_a = rtp_stop(rtp_a)
+st_b = rtp_stop(rtp_b)
+log("A: кодек", st_a.codec, "SRTP", st_a.srtp, "ключи", st_a.srtp_keying, "роль DTLS", st_a.dtls_role, "хэндшейк мс", st_a.dtls_handshake_ms, "ошибка DTLS", st_a.dtls_error, "отправлено", st_a.sent_packets, "принято", st_a.received_packets, "расшифровано", st_a.srtp_received_packets, "не расшифровано", st_a.srtp_failed_packets, "потеряно", st_a.lost_packets)
+log("B: кодек", st_b.codec, "SRTP", st_b.srtp, "ключи", st_b.srtp_keying, "роль DTLS", st_b.dtls_role, "хэндшейк мс", st_b.dtls_handshake_ms, "ошибка DTLS", st_b.dtls_error, "отправлено", st_b.sent_packets, "принято", st_b.received_packets, "расшифровано", st_b.srtp_received_packets, "не расшифровано", st_b.srtp_failed_packets, "потеряно", st_b.lost_packets)
+
+# 6. Завершаем звонок (до проверок, чтобы каналы убирались и у проваленного звонка)
+resp = ChannelDestroy(SESSION_ID, channel_id_2)
+resp = ChannelDestroy(SESSION_ID, channel_id_1)
+
+# 7. Проверки
+if st_a.srtp_keying != "dtls" {
+    fail("плечо A не DTLS:", st_a.srtp_keying)
+}
+
+if st_b.srtp_keying != "dtls" {
+    fail("плечо B не DTLS:", st_b.srtp_keying)
+}
+
+if st_a.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("плечо A не получило ключи SRTP по DTLS:", st_a.srtp, st_a.dtls_error)
+}
+
+if st_b.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("плечо B не получило ключи SRTP по DTLS:", st_b.srtp, st_b.dtls_error)
+}
+
+if st_a.srtp_received_packets < 20 {
+    fail("A мало расшифровано от MM:", st_a.srtp_received_packets)
+}
+
+if st_b.srtp_received_packets < 20 {
+    fail("B мало расшифровано от MM:", st_b.srtp_received_packets)
+}
+
+if st_a.srtp_failed_packets > 0 {
+    fail("у A не расшифровались пакеты:", st_a.srtp_failed_packets)
+}
+
+if st_b.srtp_failed_packets > 0 {
+    fail("у B не расшифровались пакеты:", st_b.srtp_failed_packets)
+}
+
+if st_a.lost_packets > 5 {
+    fail("у A потеряно пакетов:", st_a.lost_packets)
+}
+
+if st_b.lost_packets > 5 {
+    fail("у B потеряно пакетов:", st_b.lost_packets)
+}
+
+log("ОК DTLS звонок")

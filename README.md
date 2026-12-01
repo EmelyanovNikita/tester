@@ -296,6 +296,10 @@ Ctrl+C работает как `q`; второй раз — выход сраз�
 | `other_payload_packets`, `other_payload_types` | пакеты с чужим payload type (например, MM шлёт 101, а договорились о 96) |
 | `sources` | сколько разных SSRC принято. Больше 1 — в поток подмешан чужой источник (например, остатки предыдущего звонка на том же порту) |
 | `bad_packets` | не RTP |
+| `srtp` | профиль SRTP (`AES_CM_128_HMAC_SHA1_80`) или пусто, если поток без шифрования |
+| `srtp_received_packets`, `srtp_failed_packets` | при SRTP: расшифровано / не прошло расшифровку или проверку подлинности (такие пакеты отбрасываются) |
+| `srtp_keying` | способ обмена ключами: `sdes`, `dtls` или пусто. При `dtls` поле `srtp` заполняется только после успешного хэндшейка |
+| `dtls_role`, `dtls_handshake_ms`, `dtls_error` | при `srtp = "dtls"`: роль тестера (`client`/`server`), длительность хэндшейка от `rtp_start`, причина неудачи хэндшейка (пусто, если удался) |
 
 Если `received_packets` примерно вдвое больше ожидаемого, а `jitter_ms` около 0 — смотрите `sources`: скорее всего, два потока на один порт.
 
@@ -506,6 +510,8 @@ log("принято:", st.received_packets, "потеряно:", st.lost_packets
 | `codecs` | `"PCMA"`, `"PCMA,PCMU"`, `"G722"`, `"L16/16000"`, `"PCMA,telephone-event"`; порядок = предпочтение; по умолчанию `PCMU,PCMA` |
 | `dtmf_pt` | payload type telephone-event, 96–127 (по умолчанию 101) |
 | `ptime` | мс (по умолчанию 20) |
+| `srtp` | `"sdes"` — SRTP (SDES, `AES_CM_128_HMAC_SHA1_80`): в offer добавляется `a=crypto:1 ... inline:<свой ключ>`, в `rtp_start` ключ приёма берётся из `a=crypto` SDP удалённой стороны (по suite, не по тегу); нет его — ошибка. Без `srtp` поток открытый, даже если удалённая сторона прислала `a=crypto`. Пример — `scripts/many_steps/call_srtp.en`. `"dtls"` — DTLS-SRTP (RFC 5763/5764, тот же профиль): в offer `a=fingerprint:sha-256 <хэш своего сертификата>` и `a=setup`, без `a=crypto`; после `rtp_start` идёт DTLS-хэндшейк по тому же UDP-порту (DTLS и RTP различаются по первому байту, RFC 7983), ключи SRTP выводятся из него, RTP отправляется только после хэндшейка (таймаут 5 с). Сертификат пира сверяется с `a=fingerprint` удалённой стороны; нет `a=fingerprint` — ошибка `rtp_start`. Пример — `scripts/many_steps/call_dtls.en` |
+| `dtls_setup` | только с `srtp = "dtls"`: свой `a=setup` — `actpass` (по умолчанию; в ответ на `passive` тестер — DTLS-клиент, на `active` или без `a=setup` — сервер), `active` (клиент), `passive` (сервер). Пример — `scripts/many_steps/call_dtls_passive.en` |
 
 Вместо параметров можно передать готовый SDP: `rtp_open(sdp_offer)` — берутся адрес и порт из него.
 

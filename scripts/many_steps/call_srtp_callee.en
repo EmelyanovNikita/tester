@@ -1,0 +1,103 @@
+# SRTP-звонок (SDES, AES_CM_128_HMAC_SHA1_80), где абонент B — вызываемый (answerer).
+#   Плечо A — как в call_srtp.en: тестер сам предлагает a=crypto со своим ключом в ChannelAdd,
+#   MM отвечает sdp_answer с ключом MSR.
+#   Плечо B — как в call_rtp.en: ChannelAdd без SDP, MM даёт свой sdp_offer. MSR при use-srtp optional/mandatory
+#   сам включает шифрование на этом порту, поэтому в offer MM есть a=crypto с ключами MSR.
+#   Тестер отвечает на offer с шифрованием (rtp_open с offer = offer_2): a=crypto с тегом строки
+#   AES_CM_128_HMAC_SHA1_80 из offer и своим ключом; ответ уходит в MM через ChannelResource.
+#   У каждого плеча два ключа: tx — свой, rx — ключ MSR из SDP MM (у A — answer, у B — offer).
+# Звонок проваливается (fail), если плечо не перешло в SRTP, мало расшифрованных пакетов,
+# есть пакеты, не прошедшие расшифровку, или теряется больше 5 пакетов.
+#
+# Один звонок:       ./tester -p config/config.json -s scripts/many_steps/call_srtp_callee.en
+# Нагрузка:          ./tester -p config/config.json -s scripts/many_steps/call_srtp_callee.en --cps 1 --calls 100
+#
+# В work-network.xml MSR в <general> нужен use-srtp="optional" или "mandatory".
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+hold_seconds = 5
+
+# 1. Плечо A: свой RTP-порт и SDP-offer с a=crypto (свой ключ)
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes")
+resp = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, 0, "")
+
+channel_id_1 = resp.channel_id
+context_id = resp.context_id
+answer_1 = resp.sdp_answer
+
+# 2. DTMF детектор на первом плече
+dtmf_settings = {"type": 1, "pass_through_mode": false}
+resp = ChannelDTMFDetectStart(SESSION_ID, channel_id_1, dtmf_settings)
+
+# 3. Плечо B: MM предлагает свой SDP (в нём должен быть a=crypto с ключами MSR)
+resp = ChannelAdd(SESSION_ID, context_id, 0, true, "", 0, "")
+channel_id_2 = resp.channel_id
+offer_2 = resp.sdp_offer
+
+# 4. Тон на первом плече
+tone_info = {"frequency1": "425", "frequency2": "425", "on_ms": "1000", "off_ms": "4000", "duration": "0"}
+resp = ChannelTonePlay(SESSION_ID, channel_id_1, tone_info)
+
+# 5. Ответ B с шифрованием: тег из offer MM, свой ключ
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96, srtp = "sdes", offer = offer_2)
+port_info = {"action": "ACT_MODIFY", "sdp_answer": "", "sdp_offer": ""}
+port_info.sdp_answer = rtp_b.sdp
+resp = ChannelResource(SESSION_ID, channel_id_2, port_info, "")
+
+# 6. DTMF детектор на втором плече
+resp = ChannelDTMFDetectStart(SESSION_ID, channel_id_2, dtmf_settings)
+
+# 7. Обновляем оба канала
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_2, false, "", 0, "")
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_1, false, "", 0, "")
+
+# 8. Разговор: tx — свой ключ, rx — ключ MSR (у A из answer, у B из offer)
+rtp_start(rtp_a, answer_1, tone = 440)
+rtp_start(rtp_b, offer_2, tone = 1000)
+
+sleep(hold_seconds)
+
+# 9. Итоги
+st_a = rtp_stop(rtp_a)
+st_b = rtp_stop(rtp_b)
+log("A: кодек", st_a.codec, "SRTP", st_a.srtp, "отправлено", st_a.sent_packets, "принято", st_a.received_packets, "расшифровано", st_a.srtp_received_packets, "не расшифровано", st_a.srtp_failed_packets, "потеряно", st_a.lost_packets)
+log("B: кодек", st_b.codec, "SRTP", st_b.srtp, "отправлено", st_b.sent_packets, "принято", st_b.received_packets, "расшифровано", st_b.srtp_received_packets, "не расшифровано", st_b.srtp_failed_packets, "потеряно", st_b.lost_packets)
+
+# 10. Завершаем звонок (до проверок, чтобы каналы убирались и у проваленного звонка)
+resp = ChannelDestroy(SESSION_ID, channel_id_2)
+resp = ChannelDestroy(SESSION_ID, channel_id_1)
+
+# 11. Проверки
+if st_a.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("плечо A пошло не в SRTP:", st_a.srtp)
+}
+
+if st_b.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("плечо B пошло не в SRTP:", st_b.srtp)
+}
+
+if st_a.srtp_received_packets < 20 {
+    fail("A мало расшифровано от MM:", st_a.srtp_received_packets)
+}
+
+if st_b.srtp_received_packets < 20 {
+    fail("B мало расшифровано от MM:", st_b.srtp_received_packets)
+}
+
+if st_a.srtp_failed_packets > 0 {
+    fail("у A не расшифровались пакеты:", st_a.srtp_failed_packets)
+}
+
+if st_b.srtp_failed_packets > 0 {
+    fail("у B не расшифровались пакеты:", st_b.srtp_failed_packets)
+}
+
+if st_a.lost_packets > 5 {
+    fail("у A потеряно пакетов:", st_a.lost_packets)
+}
+
+if st_b.lost_packets > 5 {
+    fail("у B потеряно пакетов:", st_b.lost_packets)
+}
+
+log("ОК SRTP callee звонок")
