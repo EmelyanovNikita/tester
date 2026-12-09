@@ -1,0 +1,151 @@
+# Плечо B, optional/dtls (MSR §5 п. 5б): re-INVITE без крипто на работающем DTLS-порту — порт пересоздаётся открытым.
+#   Плечо B: offer MM RFC 5939, тестер выбирает DTLS-SRTP (a=acfg, a=setup:active), хэндшейк, SRTP.
+#   Через hold_before SSW шлёт re-INVITE плеча B: ChannelResource ACT_MODIFY с sdp_offer = rtp_b.sdp_plain (тот же порт,
+#   RTP/AVP, без крипто). При optional MM принимает (§3.1) и шлёт update-port без <crypto>; MSR на работающем DTLS-порту
+#   пересоздаёт транспорт открытым (путь re-INVITE; ошибка update-port из п. 5б для этого пути не ожидается).
+#   Тестер останавливает DTLS-сеанс B и открывает открытый сеанс на том же порту с ответом MM на re-INVITE.
+#   Проверяется: до re-INVITE B — DTLS-SRTP (>= 20 расшифровано); re-INVITE — RC_SUCCESS; после — B открытый (>= 20 принято),
+#   A продолжает SRTP (расшифрованных стало больше), 0 сбоев у A, <= 5 потерь.
+#   ИЗВЕСТНАЯ ОШИБКА MM (2026-12-08, не SRTP): re-INVITE плеча B, созданного ChannelAdd без SDP, даёт RC_INTERNAL_ERROR
+#   (port_create: PJ_EBUG), хотя update-port в MSR уходит; так же и при профиле 1 без шифрования. Тот же путь MSR (5б)
+#   через плечо A — 38_a_dtls_reinvite_plain_p4.en.
+# Медиапрофиль MM: media_profile_id = 4 (srtp optional, srtp_offer_keying dtls), задаётся 6-м аргументом ChannelAdd
+#   на обоих плечах (и при обновлении каналов).
+#
+# Один звонок:       ./tester -p config/config.json -s scripts/srtp_profile/40_b_dtls_reinvite_plain_p4.en
+# Нагрузка:          ./tester -p config/config.json -s scripts/srtp_profile/40_b_dtls_reinvite_plain_p4.en --cps 1 --calls 100
+# Успех — код возврата 0 и строка «ОК ...»; любая проверка fail — провал.
+#
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# В config.json тестера — "rtp": {"ip": "<адрес тестера, доступный для MM>"}.
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+hold_before = 3
+hold_after = 4
+profile = 4
+
+# 1. Плечо A: offerer с SRTP (SDES, RTP/SAVP + a=crypto)
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes", transport = "RTP/SAVP")
+resp = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+
+channel_id_1 = resp.channel_id
+context_id = resp.context_id
+answer_1 = resp.sdp_answer
+
+# 2. Плечо B: ChannelAdd без SDP, offer MM RFC 5939 (DTLS)
+resp = ChannelAdd(SESSION_ID, context_id, 0, true, "", profile, "")
+channel_id_2 = resp.channel_id
+offer_2 = resp.sdp_offer
+log("offer MM плеча B:", offer_2)
+
+# 3. Ответ B: DTLS-SRTP по RFC 5939
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96, srtp = "dtls", dtls_setup = "active", offer = offer_2)
+log("ответ тестера плеча B:", rtp_b.sdp)
+port_info = {"action": "ACT_MODIFY", "sdp_answer": "", "sdp_offer": ""}
+port_info.sdp_answer = rtp_b.sdp
+resp = ChannelResource(SESSION_ID, channel_id_2, port_info, "")
+
+# 4. Обновляем оба канала
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_2, false, "", profile, "")
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_1, false, "", profile, "")
+
+# 5. Разговор в DTLS-SRTP
+rtp_start(rtp_a, answer_1, tone = 440)
+rtp_start(rtp_b, offer_2, tone = 1000)
+
+sleep(hold_before)
+st_a_mid = rtp_stats(rtp_a)
+st_b1 = rtp_stop(rtp_b)
+log("B до re-INVITE: кодек", st_b1.codec, "SRTP", st_b1.srtp, "ключи", st_b1.srtp_keying, "роль DTLS", st_b1.dtls_role, "ошибка DTLS", st_b1.dtls_error, "принято", st_b1.received_packets, "расшифровано", st_b1.srtp_received_packets, "не расшифровано", st_b1.srtp_failed_packets, "потеряно", st_b1.lost_packets)
+
+# 6. re-INVITE плеча B без шифрования (тот же порт)
+port_re = {"action": "ACT_MODIFY", "sdp_answer": "", "sdp_offer": ""}
+port_re.sdp_offer = rtp_b.sdp_plain
+log("re-INVITE плеча B:", rtp_b.sdp_plain)
+resp_re = ChannelResource(SESSION_ID, channel_id_2, port_re, "")
+log("ChannelResource (re-INVITE) плеча B:", resp_re.reply_code)
+log("ответ MM на re-INVITE плеча B:", resp_re.sdp_answer)
+
+# 7. Открытый сеанс B на том же порту с ответом MM
+rtp_b2 = rtp_open(port = rtp_b.port, codecs = "PCMA,telephone-event", dtmf_pt = 96)
+rtp_start(rtp_b2, resp_re.sdp_answer, tone = 1000)
+
+sleep(hold_after)
+
+# 8. Итоги
+st_a = rtp_stop(rtp_a)
+st_b = rtp_stop(rtp_b2)
+log("A: кодек", st_a.codec, "SRTP", st_a.srtp, "ключи", st_a.srtp_keying, "роль DTLS", st_a.dtls_role, "ошибка DTLS", st_a.dtls_error, "отправлено", st_a.sent_packets, "принято", st_a.received_packets, "расшифровано", st_a.srtp_received_packets, "не расшифровано", st_a.srtp_failed_packets, "потеряно", st_a.lost_packets)
+log("B после re-INVITE: кодек", st_b.codec, "SRTP", st_b.srtp, "ключи", st_b.srtp_keying, "роль DTLS", st_b.dtls_role, "ошибка DTLS", st_b.dtls_error, "отправлено", st_b.sent_packets, "принято", st_b.received_packets, "расшифровано", st_b.srtp_received_packets, "не расшифровано", st_b.srtp_failed_packets, "потеряно", st_b.lost_packets)
+log("A до re-INVITE: расшифровано", st_a_mid.srtp_received_packets)
+
+# 9. Завершаем звонок
+resp = ChannelDestroy(SESSION_ID, channel_id_2)
+resp = ChannelDestroy(SESSION_ID, channel_id_1)
+
+# 10. Проверки
+if st_b1.srtp_keying != "dtls" {
+    fail("B до re-INVITE: ключи не dtls:", st_b1.srtp_keying)
+}
+
+if st_b1.dtls_role != "client" {
+    fail("B до re-INVITE: роль DTLS не client:", st_b1.dtls_role)
+}
+
+if st_b1.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("B до re-INVITE: поток не SRTP:", st_b1.srtp, st_b1.dtls_error)
+}
+
+if st_b1.srtp_received_packets < 20 {
+    fail("B до re-INVITE: мало расшифровано от MM:", st_b1.srtp_received_packets)
+}
+
+if st_b1.srtp_failed_packets > 0 {
+    fail("B до re-INVITE: не расшифровались пакеты:", st_b1.srtp_failed_packets)
+}
+
+if st_b1.lost_packets > 5 {
+    fail("B до re-INVITE: потеряно пакетов:", st_b1.lost_packets)
+}
+
+if resp_re.reply_code != RC_SUCCESS {
+    fail("re-INVITE плеча B: ожидался RC_SUCCESS, получен", resp_re.reply_code)
+}
+
+if st_b.srtp != "" {
+    fail("B после re-INVITE: поток зашифрован, а должен быть открытым:", st_b.srtp)
+}
+
+if st_b.received_packets < 20 {
+    fail("B после re-INVITE: мало принято от MM:", st_b.received_packets)
+}
+
+if st_b.lost_packets > 5 {
+    fail("B после re-INVITE: потеряно пакетов:", st_b.lost_packets)
+}
+
+if st_a.srtp_keying != "sdes" {
+    fail("A: ключи не sdes:", st_a.srtp_keying)
+}
+
+if st_a.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("A: поток не SRTP:", st_a.srtp, st_a.dtls_error)
+}
+
+if st_a.srtp_received_packets < 200 {
+    fail("A: мало расшифровано от MM:", st_a.srtp_received_packets)
+}
+
+if st_a.srtp_failed_packets > 0 {
+    fail("A: не расшифровались пакеты:", st_a.srtp_failed_packets)
+}
+
+if st_a.lost_packets > 5 {
+    fail("A: потеряно пакетов:", st_a.lost_packets)
+}
+
+if st_a.srtp_received_packets <= st_a_mid.srtp_received_packets {
+    fail("A: после re-INVITE B расшифрованных не прибавилось:", st_a_mid.srtp_received_packets, st_a.srtp_received_packets)
+}
+
+log("ОК 40_b_dtls_reinvite_plain_p4.en")

@@ -321,8 +321,14 @@ func TestOfferWithFingerprint(t *testing.T) {
 		t.Errorf("round-trip: algo %q fp %q setup %q crypto %v", audio.FingerprintAlgo, audio.Fingerprint, audio.Setup, audio.Crypto)
 	}
 
-	// без fingerprint нет и setup
+	// без fingerprint a=setup печатается сам по себе (заведомо неверный DTLS-ответ для негативных проверок)
 	offer.Fingerprint = ""
+	if text := offer.String(); strings.Contains(text, "a=fingerprint") || !strings.Contains(text, "a=setup:actpass\r\n") {
+		t.Errorf("a=setup без a=fingerprint:\n%s", text)
+	}
+
+	// ни того ни другого — открытый SDP
+	offer.Setup = ""
 	if text := offer.String(); strings.Contains(text, "a=fingerprint") || strings.Contains(text, "a=setup") {
 		t.Errorf("a=fingerprint/a=setup без DTLS:\n%s", text)
 	}
@@ -341,5 +347,50 @@ func TestParseDTLSAnswer(t *testing.T) {
 	audio, _ := desc.Audio()
 	if audio.FingerprintAlgo != "SHA-256" || audio.Fingerprint != "0A:1B:2C" || audio.Setup != "passive" || audio.Proto != "RTP/AVP" {
 		t.Errorf("algo %q fp %q setup %q proto %q", audio.FingerprintAlgo, audio.Fingerprint, audio.Setup, audio.Proto)
+	}
+}
+
+// Offer RFC 5939 с a=creq: крипто уходит в a=acap, основная конфигурация RTP/AVP; разбор a=creq и a=csup
+func TestCapNegOfferCReq(t *testing.T) {
+	sdes := Offer{IP: "10.0.0.1", Port: 4000, Codecs: []PayloadCodec{{PayloadType: 8, Codec: Codec{Name: "PCMA", ClockRate: 8000}}},
+		Crypto:       []CryptoLine{{Tag: 1, Suite: "AES_CM_128_HMAC_SHA1_80", KeyB64: "KEY"}},
+		CapTransport: TransportSAVP, SessionCReq: []string{"foo"}, CReq: []string{"cap-v0"}}
+
+	text := sdes.String()
+
+	for _, want := range []string{"m=audio 4000 RTP/AVP 8\r\n", "a=tcap:1 RTP/SAVP\r\n",
+		"a=acap:1 crypto:1 AES_CM_128_HMAC_SHA1_80 inline:KEY\r\n", "a=pcfg:1 t=1 a=1\r\n", "t=0 0\r\na=creq:foo\r\n",
+		"a=creq:cap-v0\r\n"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("нет %q в\n%s", want, text)
+		}
+	}
+
+	if strings.Contains(text, "a=crypto:") {
+		t.Fatalf("a=crypto вне a=acap:\n%s", text)
+	}
+
+	dtls := Offer{IP: "10.0.0.1", Port: 4000, Codecs: sdes.Codecs, FingerprintAlgo: "sha-256", Fingerprint: "AA:BB",
+		Setup: "actpass", CapTransport: TransportTLSSAVP}
+
+	text = dtls.String()
+
+	for _, want := range []string{"a=tcap:1 UDP/TLS/RTP/SAVP\r\n", "a=acap:1 fingerprint:sha-256 AA:BB\r\n",
+		"a=acap:2 setup:actpass\r\n", "a=pcfg:1 t=1 a=1,2\r\n"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("нет %q в\n%s", want, text)
+		}
+	}
+
+	desc, err := Parse("v=0\r\na=csup:cap-v0\r\na=creq:x\r\nm=audio 1 RTP/SAVP 8\r\na=csup:cap-v0\r\na=creq:\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	audio := desc.Media[0]
+
+	if len(desc.SessionCSup) != 1 || desc.SessionCSup[0] != "cap-v0" || len(desc.SessionCReq) != 1 ||
+		len(audio.CSup) != 1 || audio.CSup[0] != "cap-v0" || len(audio.CReq) != 1 || audio.CReq[0] != "" {
+		t.Fatalf("csup/creq: %+v %+v %+v %+v", desc.SessionCSup, desc.SessionCReq, audio.CSup, audio.CReq)
 	}
 }

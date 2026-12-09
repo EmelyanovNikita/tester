@@ -1,0 +1,90 @@
+# Плечо A: offer RTP/AVP + a=crypto при srtp disabled — MM отвечает БЕЗ a=crypto, медиа открытое.
+#   Плечо A — тестер-offerer с SDES (RTP/AVP + a=crypto, best-effort SRTP). MM вычищает крипто до create-port,
+#   MSR открывает открытый порт, в sdp_answer нет a=crypto. Тестер видит ответ без a=crypto на свой offer RTP/AVP
+#   и откатывается на открытый RTP (в логе rtp_start: «best-effort SRTP, открытый RTP»).
+#   Плечо B — ChannelAdd без SDP: при disabled offer MM — RTP/AVP без крипто, тестер отвечает открытым RTP.
+#   Проверяется: оба плеча открытые (srtp пусто: будь в ответе MM a=crypto, плечо A пошло бы в SRTP),
+#   >= 20 принято, <= 5 потерь.
+# Медиапрофиль MM: media_profile_id = 1 (srtp disabled), задаётся 6-м аргументом ChannelAdd
+#   на обоих плечах (и при обновлении каналов).
+# Ожидается: ChannelAdd плеча A — RC_SUCCESS, ответ без a=crypto, медиа обоих плеч открытое.
+#
+# Один звонок:       ./tester -p config/config.json -s scripts/srtp_profile/14_a_avp_crypto_p1_plain.en
+# Нагрузка:          ./tester -p config/config.json -s scripts/srtp_profile/14_a_avp_crypto_p1_plain.en --cps 1 --calls 100
+# Успех — код возврата 0 и строка «ОК ...»; любая проверка fail — провал.
+#
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# В config.json тестера — "rtp": {"ip": "<адрес тестера, доступный для MM>"}.
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+hold_seconds = 5
+profile = 1
+
+# 1. Плечо A: offerer с SRTP (SDES, RTP/AVP + a=crypto со своим ключом)
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes")
+resp = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+
+channel_id_1 = resp.channel_id
+context_id = resp.context_id
+answer_1 = resp.sdp_answer
+log("ответ MM плеча A (a=crypto быть не должно):", answer_1)
+
+# 2. Плечо B: ChannelAdd без SDP, MM предлагает свой SDP по медиапрофилю
+resp = ChannelAdd(SESSION_ID, context_id, 0, true, "", profile, "")
+channel_id_2 = resp.channel_id
+offer_2 = resp.sdp_offer
+log("offer MM плеча B:", offer_2)
+
+# 3. Ответ B открытым RTP
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96, offer = offer_2)
+log("ответ тестера плеча B:", rtp_b.sdp)
+port_info = {"action": "ACT_MODIFY", "sdp_answer": "", "sdp_offer": ""}
+port_info.sdp_answer = rtp_b.sdp
+resp = ChannelResource(SESSION_ID, channel_id_2, port_info, "")
+
+# 4. Обновляем оба канала
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_2, false, "", profile, "")
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_1, false, "", profile, "")
+
+# 5. Разговор
+rtp_start(rtp_a, answer_1, tone = 440)
+rtp_start(rtp_b, offer_2, tone = 1000)
+
+sleep(hold_seconds)
+
+# 6. Итоги
+st_a = rtp_stop(rtp_a)
+st_b = rtp_stop(rtp_b)
+log("A: кодек", st_a.codec, "SRTP", st_a.srtp, "ключи", st_a.srtp_keying, "роль DTLS", st_a.dtls_role, "ошибка DTLS", st_a.dtls_error, "отправлено", st_a.sent_packets, "принято", st_a.received_packets, "расшифровано", st_a.srtp_received_packets, "не расшифровано", st_a.srtp_failed_packets, "потеряно", st_a.lost_packets)
+log("B: кодек", st_b.codec, "SRTP", st_b.srtp, "ключи", st_b.srtp_keying, "роль DTLS", st_b.dtls_role, "ошибка DTLS", st_b.dtls_error, "отправлено", st_b.sent_packets, "принято", st_b.received_packets, "расшифровано", st_b.srtp_received_packets, "не расшифровано", st_b.srtp_failed_packets, "потеряно", st_b.lost_packets)
+
+# 7. Завершаем звонок (до проверок, чтобы каналы убирались и у проваленного звонка)
+resp = ChannelDestroy(SESSION_ID, channel_id_2)
+resp = ChannelDestroy(SESSION_ID, channel_id_1)
+
+# 8. Проверки
+if st_a.srtp != "" {
+    fail("плечо A зашифровано, а должно быть открытым:", st_a.srtp)
+}
+
+if st_a.received_packets < 20 {
+    fail("A: мало принято от MM:", st_a.received_packets)
+}
+
+if st_a.lost_packets > 5 {
+    fail("A: потеряно пакетов:", st_a.lost_packets)
+}
+
+if st_b.srtp != "" {
+    fail("плечо B зашифровано, а должно быть открытым:", st_b.srtp)
+}
+
+if st_b.received_packets < 20 {
+    fail("B: мало принято от MM:", st_b.received_packets)
+}
+
+if st_b.lost_packets > 5 {
+    fail("B: потеряно пакетов:", st_b.lost_packets)
+}
+
+log("ОК плечо A с a=crypto при disabled: ответ без шифрования, открытый RTP")

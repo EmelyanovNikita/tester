@@ -1,0 +1,33 @@
+# Плечо A, mandatory/sdes (ТЗ MM §3.1): offer RTP/AVP + a=crypto — отказ (при mandatory RTP/AVP всегда отказ).
+#   Ожидается: ChannelAdd плеча A — RC_INVALID_SDP.
+# Медиапрофиль MM: media_profile_id = 3 (srtp mandatory, srtp_offer_keying sdes), задаётся 6-м аргументом ChannelAdd
+#   на обоих плечах (и при обновлении каналов).
+#
+# Запуск ТОЛЬКО с --continue-on-error (иначе сценарий остановится на ожидаемой ошибке):
+#   ./tester -p config/config.json --continue-on-error -s scripts/srtp_profile/27_a_avp_crypto_p3_refused.en
+# Код возврата тестера будет 1, в итоге «команд с ошибками: 1» — это ожидаемый отказ MM.
+# Успех — строка «ОК ...» в выводе и нет строк fail; иная ошибка или второй сбой — провал.
+#
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# В config.json тестера — "rtp": {"ip": "<адрес тестера, доступный для MM>"}.
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+profile = 3
+
+# 1. Плечо A: offerer RTP/AVP + a=crypto (не по RFC 4568 §6)
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes")
+log("offer тестера плеча A:", rtp_a.sdp)
+resp_a = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+log("ChannelAdd плеча A:", resp_a.reply_code)
+
+# 2. Если MM всё же создал канал — убираем его
+if resp_a.reply_code == RC_SUCCESS {
+    resp = ChannelDestroy(SESSION_ID, resp_a.channel_id)
+}
+
+# 3. Проверка
+if resp_a.reply_code != RC_INVALID_SDP {
+    fail("ChannelAdd плеча A: ожидался RC_INVALID_SDP, получен", resp_a.reply_code)
+} else {
+    log("ОК 27_a_avp_crypto_p3_refused.en: отказ RC_INVALID_SDP")
+}

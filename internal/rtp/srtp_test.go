@@ -199,9 +199,16 @@ func TestOpenSRTPOffer(t *testing.T) {
 		t.Errorf("a=crypto в offer: %+v", audio.Crypto)
 	}
 
-	// SRTP включён, а в SDP удалённой стороны нет a=crypto — ошибка запуска
-	plain := "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 24998 RTP/AVP 0\r\n"
-	if err := session.Start(StartOptions{RemoteSDP: plain}); err == nil || !strings.Contains(err.Error(), "нет a=crypto") {
+	// SRTP включён, свой offer RTP/SAVP, а в SDP удалённой стороны нет a=crypto — ошибка запуска
+	// (при RTP/AVP — откат на открытый RTP, см. TestBestEffortFallback)
+	savp, err := factory.Open(OpenOptions{SRTP: SRTPModeSDES, Transport: sdp.TransportSAVP})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer savp.Stop()
+
+	plain := "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 24998 RTP/SAVP 0\r\n"
+	if err := savp.Start(StartOptions{RemoteSDP: plain}); err == nil || !strings.Contains(err.Error(), "нет a=crypto") {
 		t.Errorf("старт без a=crypto: %v", err)
 	}
 }
@@ -284,8 +291,7 @@ func TestOpenSRTPAnswerErrors(t *testing.T) {
 		opts OpenOptions
 		want string
 	}{
-		{"offer без srtp", OpenOptions{AnswerTo: "v=0\r\nm=audio 24998 RTP/AVP 8\r\n"}, "offer задаётся только вместе с srtp"},
-		{"offer с dtls", OpenOptions{SRTP: SRTPModeDTLS, AnswerTo: "v=0\r\nm=audio 24998 RTP/AVP 8\r\n"}, "offer задаётся только вместе с srtp"},
+		{"dtls на offer без a=fingerprint", OpenOptions{SRTP: SRTPModeDTLS, AnswerTo: "v=0\r\nm=audio 24998 RTP/AVP 8\r\n"}, "в offer нет a=fingerprint"},
 		{"в offer нет a=crypto", OpenOptions{SRTP: SRTPModeSDES, AnswerTo: "v=0\r\nm=audio 24998 RTP/AVP 8\r\n"}, "в offer нет a=crypto"},
 		{"в offer нет нужного suite", OpenOptions{SRTP: SRTPModeSDES,
 			AnswerTo: "v=0\r\nm=audio 24998 RTP/AVP 8\r\na=crypto:2 AES_CM_128_HMAC_SHA1_32 inline:" + key + "\r\n"}, "нет a=crypto с " + SRTPSuite},

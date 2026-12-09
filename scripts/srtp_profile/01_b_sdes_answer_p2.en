@@ -1,0 +1,129 @@
+# Плечо B, optional/sdes (ТЗ MM §6 п. 4, 4а): offer MM по RFC 5939, тестер выбирает SRTP.
+#   Offer MM: m-строка RTP/AVP, a=tcap:1 RTP/SAVP, a=acap:1..4 crypto:1..4, a=pcfg:1 t=1 a=1 … a=pcfg:4 t=1 a=4, a=crypto вне a=acap нет.
+#   Ответ тестера: m-строка RTP/SAVP, a=acfg:3 t=1 a=3, a=crypto:3 AES_CM_128_HMAC_SHA1_80 со своим ключом.
+#   Плечо A — тестер-offerer RTP/SAVP + a=crypto.
+#   Проверяется: форма offer MM (поля offer_* описателя), a=acfg ответа; оба плеча SRTP, >= 20 расшифровано, 0 сбоев, <= 5 потерь.
+#   Ожидается: ChannelResource плеча B — RC_SUCCESS, медиа обоих плеч SRTP (SDES).
+# Медиапрофиль MM: media_profile_id = 2 (srtp optional, srtp_offer_keying sdes), задаётся 6-м аргументом ChannelAdd
+#   на обоих плечах (и при обновлении каналов).
+#
+# Один звонок:       ./tester -p config/config.json -s scripts/srtp_profile/01_b_sdes_answer_p2.en
+# Нагрузка:          ./tester -p config/config.json -s scripts/srtp_profile/01_b_sdes_answer_p2.en --cps 1 --calls 100
+# Успех — код возврата 0 и строка «ОК ...»; любая проверка fail — провал.
+#
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# В config.json тестера — "rtp": {"ip": "<адрес тестера, доступный для MM>"}.
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+hold_seconds = 5
+profile = 2
+
+# 1. Плечо A: offerer с SRTP (SDES, RTP/SAVP + a=crypto)
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes", transport = "RTP/SAVP")
+resp = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+
+channel_id_1 = resp.channel_id
+context_id = resp.context_id
+answer_1 = resp.sdp_answer
+log("ответ MM плеча A:", answer_1)
+
+# 2. Плечо B: ChannelAdd без SDP, MM предлагает свой SDP по медиапрофилю
+resp = ChannelAdd(SESSION_ID, context_id, 0, true, "", profile, "")
+channel_id_2 = resp.channel_id
+offer_2 = resp.sdp_offer
+log("offer MM плеча B:", offer_2)
+
+# 3. Ответ B на offer MM: SRTP по RFC 5939 (RTP/SAVP + a=acfg + a=crypto из acap)
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96, srtp = "sdes", offer = offer_2)
+log("ответ тестера плеча B:", rtp_b.sdp)
+port_info = {"action": "ACT_MODIFY", "sdp_answer": "", "sdp_offer": ""}
+port_info.sdp_answer = rtp_b.sdp
+resp = ChannelResource(SESSION_ID, channel_id_2, port_info, "")
+
+# 4. Обновляем оба канала
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_2, false, "", profile, "")
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_1, false, "", profile, "")
+
+# 5. Разговор
+rtp_start(rtp_a, answer_1, tone = 440)
+rtp_start(rtp_b, offer_2, tone = 1000)
+
+sleep(hold_seconds)
+
+# 6. Итоги
+st_a = rtp_stop(rtp_a)
+st_b = rtp_stop(rtp_b)
+log("A: кодек", st_a.codec, "SRTP", st_a.srtp, "ключи", st_a.srtp_keying, "роль DTLS", st_a.dtls_role, "ошибка DTLS", st_a.dtls_error, "отправлено", st_a.sent_packets, "принято", st_a.received_packets, "расшифровано", st_a.srtp_received_packets, "не расшифровано", st_a.srtp_failed_packets, "потеряно", st_a.lost_packets)
+log("B: кодек", st_b.codec, "SRTP", st_b.srtp, "ключи", st_b.srtp_keying, "роль DTLS", st_b.dtls_role, "ошибка DTLS", st_b.dtls_error, "отправлено", st_b.sent_packets, "принято", st_b.received_packets, "расшифровано", st_b.srtp_received_packets, "не расшифровано", st_b.srtp_failed_packets, "потеряно", st_b.lost_packets)
+log("B: a=acfg ответа", rtp_b.acfg, "профиль offer MM", rtp_b.offer_proto, "крипто вне a=acap", rtp_b.offer_crypto, "a=pcfg", rtp_b.offer_pcfg, "a=acap", rtp_b.offer_acap)
+
+# 7. Завершаем звонок (до проверок, чтобы каналы убирались и у проваленного звонка)
+resp = ChannelDestroy(SESSION_ID, channel_id_2)
+resp = ChannelDestroy(SESSION_ID, channel_id_1)
+
+# 8. Проверки
+if rtp_b.offer_proto != "RTP/AVP" {
+    fail("профиль m-строки offer MM: ожидалось RTP/AVP, получено", rtp_b.offer_proto)
+}
+
+if rtp_b.offer_crypto != 0 {
+    fail("a=crypto/a=fingerprint/a=setup вне a=acap в offer MM: ожидалось 0, получено", rtp_b.offer_crypto)
+}
+
+if rtp_b.offer_pcfg != 4 {
+    fail("a=pcfg в offer MM: ожидалось 4 (по одной на ключ, RFC 5939 §3.5.1), получено", rtp_b.offer_pcfg)
+}
+
+if rtp_b.offer_tcap != 1 {
+    fail("профилей a=tcap в offer MM: ожидалось 1, получено", rtp_b.offer_tcap)
+}
+
+if rtp_b.offer_acap != 4 {
+    fail("a=acap в offer MM: ожидалось 4, получено", rtp_b.offer_acap)
+}
+
+if rtp_b.acfg != "3 t=1 a=3" {
+    fail("a=acfg ответа тестера: ожидалось «3 t=1 a=3», получено", rtp_b.acfg)
+}
+
+if st_a.srtp_keying != "sdes" {
+    fail("A: ключи не sdes:", st_a.srtp_keying)
+}
+
+if st_a.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("A: поток не SRTP:", st_a.srtp, st_a.dtls_error)
+}
+
+if st_a.srtp_received_packets < 20 {
+    fail("A: мало расшифровано от MM:", st_a.srtp_received_packets)
+}
+
+if st_a.srtp_failed_packets > 0 {
+    fail("A: не расшифровались пакеты:", st_a.srtp_failed_packets)
+}
+
+if st_a.lost_packets > 5 {
+    fail("A: потеряно пакетов:", st_a.lost_packets)
+}
+
+if st_b.srtp_keying != "sdes" {
+    fail("B: ключи не sdes:", st_b.srtp_keying)
+}
+
+if st_b.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("B: поток не SRTP:", st_b.srtp, st_b.dtls_error)
+}
+
+if st_b.srtp_received_packets < 20 {
+    fail("B: мало расшифровано от MM:", st_b.srtp_received_packets)
+}
+
+if st_b.srtp_failed_packets > 0 {
+    fail("B: не расшифровались пакеты:", st_b.srtp_failed_packets)
+}
+
+if st_b.lost_packets > 5 {
+    fail("B: потеряно пакетов:", st_b.lost_packets)
+}
+
+log("ОК 01_b_sdes_answer_p2.en")

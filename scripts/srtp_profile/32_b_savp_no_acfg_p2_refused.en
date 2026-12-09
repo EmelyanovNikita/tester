@@ -1,0 +1,76 @@
+# Плечо B, srtp optional, srtp_offer_keying sdes (ТЗ MM §3.3, §6 п. 4а/4б): offer MM по RFC 5939, ответ тестера испорчен.
+#   Ответ тестера: m-строка RTP/SAVP (профиль tcap) + a=crypto:3, но без a=acfg;
+#   профиль не соответствует ни основной, ни выбранной конфигурации (RFC 3264 §6, RFC 5939 §3.6.2) → отказ.
+#   Плечо A — тестер-offerer RTP/SAVP + a=crypto.
+#   Ожидается: ChannelResource плеча B — RC_INVALID_SDP (update-port в MSR не уходит).
+# Медиапрофиль MM: media_profile_id = 2 (srtp optional, srtp_offer_keying sdes), задаётся 6-м аргументом ChannelAdd
+#   на обоих плечах (и при обновлении каналов).
+#
+# Запуск ТОЛЬКО с --continue-on-error (иначе сценарий остановится на ожидаемой ошибке):
+#   ./tester -p config/config.json --continue-on-error -s scripts/srtp_profile/32_b_savp_no_acfg_p2_refused.en
+# Код возврата тестера будет 1, в итоге «команд с ошибками: 1» — это ожидаемый отказ MM.
+# Успех — строка «ОК ...» в выводе и нет строк fail; иная ошибка или второй сбой — провал.
+#
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# В config.json тестера — "rtp": {"ip": "<адрес тестера, доступный для MM>"}.
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+profile = 2
+
+# 1. Плечо A: offerer с SRTP (SDES, RTP/SAVP + a=crypto)
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes", transport = "RTP/SAVP")
+resp = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+
+channel_id_1 = resp.channel_id
+context_id = resp.context_id
+answer_1 = resp.sdp_answer
+log("ответ MM плеча A:", answer_1)
+
+# 2. Плечо B: ChannelAdd без SDP, MM предлагает свой SDP по медиапрофилю
+resp = ChannelAdd(SESSION_ID, context_id, 0, true, "", profile, "")
+channel_id_2 = resp.channel_id
+offer_2 = resp.sdp_offer
+log("offer MM плеча B:", offer_2)
+
+# 3. Ответ B на offer MM: m-строка RTP/SAVP (профиль tcap) + a=crypto:3, но без a=acfg
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96, srtp = "sdes", answer_mangle = "acfg_missing", offer = offer_2)
+log("ответ тестера плеча B:", rtp_b.sdp)
+port_info = {"action": "ACT_MODIFY", "sdp_answer": "", "sdp_offer": ""}
+port_info.sdp_answer = rtp_b.sdp
+resp_b = ChannelResource(SESSION_ID, channel_id_2, port_info, "")
+log("ChannelResource плеча B:", resp_b.reply_code)
+
+# 4. Убираем каналы в любом случае (RTP-порты тестер закроет сам в конце сценария)
+resp = ChannelDestroy(SESSION_ID, channel_id_2)
+resp = ChannelDestroy(SESSION_ID, channel_id_1)
+
+# 5. Проверки
+if rtp_b.offer_proto != "RTP/AVP" {
+    fail("профиль m-строки offer MM: ожидалось RTP/AVP, получено", rtp_b.offer_proto)
+}
+
+if rtp_b.offer_crypto != 0 {
+    fail("a=crypto/a=fingerprint/a=setup вне a=acap в offer MM: ожидалось 0, получено", rtp_b.offer_crypto)
+}
+
+if rtp_b.offer_pcfg != 4 {
+    fail("a=pcfg в offer MM: ожидалось 4 (по одной на ключ, RFC 5939 §3.5.1), получено", rtp_b.offer_pcfg)
+}
+
+if rtp_b.offer_tcap != 1 {
+    fail("профилей a=tcap в offer MM: ожидалось 1, получено", rtp_b.offer_tcap)
+}
+
+if rtp_b.offer_acap != 4 {
+    fail("a=acap в offer MM: ожидалось 4, получено", rtp_b.offer_acap)
+}
+
+if rtp_b.acfg != "" {
+    fail("a=acfg ответа тестера: ожидалось «», получено", rtp_b.acfg)
+}
+
+if resp_b.reply_code != RC_INVALID_SDP {
+    fail("ChannelResource плеча B: ожидался RC_INVALID_SDP, получен", resp_b.reply_code)
+} else {
+    log("ОК 32_b_savp_no_acfg_p2_refused.en: отказ RC_INVALID_SDP")
+}

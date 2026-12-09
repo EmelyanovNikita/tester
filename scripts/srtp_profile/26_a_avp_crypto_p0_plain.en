@@ -1,0 +1,81 @@
+# Плечо A, профиль по умолчанию 0 (disabled, ТЗ MM §2, §3.1): offer RTP/AVP + a=crypto — крипто игнорируется.
+#   Оба плеча — тестер-offerer RTP/AVP + a=crypto; ответ MM без a=crypto, медиа открытое.
+#   Проверяется: оба плеча открытые, >= 20 принято, <= 5 потерь.
+#   Ожидается: оба ChannelAdd — RC_SUCCESS, медиа открытое.
+# Медиапрофиль MM: media_profile_id = 0 (профиль по умолчанию (srtp disabled)), задаётся 6-м аргументом ChannelAdd
+#   на обоих плечах (и при обновлении каналов).
+#
+# Один звонок:       ./tester -p config/config.json -s scripts/srtp_profile/26_a_avp_crypto_p0_plain.en
+# Нагрузка:          ./tester -p config/config.json -s scripts/srtp_profile/26_a_avp_crypto_p0_plain.en --cps 1 --calls 100
+# Успех — код возврата 0 и строка «ОК ...»; любая проверка fail — провал.
+#
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# В config.json тестера — "rtp": {"ip": "<адрес тестера, доступный для MM>"}.
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+hold_seconds = 5
+profile = 0
+
+# 1. Плечо A: offerer RTP/AVP + a=crypto (не по RFC 4568 §6)
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes")
+resp = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+
+channel_id_1 = resp.channel_id
+context_id = resp.context_id
+answer_1 = resp.sdp_answer
+log("ответ MM плеча A:", answer_1)
+
+# 2. Плечо B: тоже offerer, offerer RTP/AVP + a=crypto (не по RFC 4568 §6)
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96, srtp = "sdes")
+resp = ChannelAdd(SESSION_ID, context_id, 0, true, rtp_b.sdp, profile, "")
+
+channel_id_2 = resp.channel_id
+answer_2 = resp.sdp_answer
+log("ответ MM плеча B:", answer_2)
+
+# 3. Обновляем оба канала
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_2, false, "", profile, "")
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_1, false, "", profile, "")
+
+# 4. Разговор
+rtp_start(rtp_a, answer_1, tone = 440)
+rtp_start(rtp_b, answer_2, tone = 1000)
+
+sleep(hold_seconds)
+
+# 5. Итоги
+st_a = rtp_stop(rtp_a)
+st_b = rtp_stop(rtp_b)
+log("A: кодек", st_a.codec, "SRTP", st_a.srtp, "ключи", st_a.srtp_keying, "роль DTLS", st_a.dtls_role, "ошибка DTLS", st_a.dtls_error, "отправлено", st_a.sent_packets, "принято", st_a.received_packets, "расшифровано", st_a.srtp_received_packets, "не расшифровано", st_a.srtp_failed_packets, "потеряно", st_a.lost_packets)
+log("B: кодек", st_b.codec, "SRTP", st_b.srtp, "ключи", st_b.srtp_keying, "роль DTLS", st_b.dtls_role, "ошибка DTLS", st_b.dtls_error, "отправлено", st_b.sent_packets, "принято", st_b.received_packets, "расшифровано", st_b.srtp_received_packets, "не расшифровано", st_b.srtp_failed_packets, "потеряно", st_b.lost_packets)
+
+# 6. Завершаем звонок
+resp = ChannelDestroy(SESSION_ID, channel_id_2)
+resp = ChannelDestroy(SESSION_ID, channel_id_1)
+
+# 7. Проверки
+if st_a.srtp != "" {
+    fail("A: поток зашифрован, а должен быть открытым:", st_a.srtp)
+}
+
+if st_a.received_packets < 20 {
+    fail("A: мало принято от MM:", st_a.received_packets)
+}
+
+if st_a.lost_packets > 5 {
+    fail("A: потеряно пакетов:", st_a.lost_packets)
+}
+
+if st_b.srtp != "" {
+    fail("B: поток зашифрован, а должен быть открытым:", st_b.srtp)
+}
+
+if st_b.received_packets < 20 {
+    fail("B: мало принято от MM:", st_b.received_packets)
+}
+
+if st_b.lost_packets > 5 {
+    fail("B: потеряно пакетов:", st_b.lost_packets)
+}
+
+log("ОК 26_a_avp_crypto_p0_plain.en")

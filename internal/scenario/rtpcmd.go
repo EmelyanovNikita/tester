@@ -30,8 +30,8 @@ type rtpSpec struct {
 var rtpSpecs = map[string]rtpSpec{
 	"rtp_open": {
 		minArgs: 0, maxArgs: 1,
-		options: []string{"ip", "port", "codecs", "ptime", "dtmf_pt", "srtp", "dtls_setup", "offer"},
-		usage:   "rtp = rtp_open()  или  rtp = rtp_open(sdp_offer)  или  rtp = rtp_open(codecs = \"PCMA,telephone-event\", ptime = 20, srtp = \"sdes\" | \"dtls\", dtls_setup = \"actpass\")  или  rtp = rtp_open(srtp = \"sdes\", offer = offer_2)",
+		options: []string{"ip", "port", "codecs", "ptime", "dtmf_pt", "srtp", "dtls_setup", "offer", "transport", "answer_mangle", "capneg", "creq", "session_creq"},
+		usage:   "rtp = rtp_open(srtp = \"sdes\", capneg = true, creq = \"cap-v0\", session_creq = \"cap-v0\")  или  rtp = rtp_open()  или  rtp = rtp_open(sdp_offer)  или  rtp = rtp_open(codecs = \"PCMA,telephone-event\", ptime = 20, srtp = \"sdes\" | \"dtls\", dtls_setup = \"actpass\", transport = \"RTP/SAVP\")  или  rtp = rtp_open(srtp = \"sdes\" | \"dtls\", offer = offer_2, answer_mangle = \"crypto_two\" | \"acfg_wrong_cfg\" | ...)",
 	},
 	"rtp_start": {
 		minArgs: 2, maxArgs: 2,
@@ -44,6 +44,7 @@ var rtpSpecs = map[string]rtpSpec{
 		usage:   "rtp_dtmf(rtp, \"123#\", duration = 160, gap = 100, volume = 10)",
 	},
 	"rtp_stats": {minArgs: 1, maxArgs: 1, usage: "st = rtp_stats(rtp)"},
+	"sdp_info":  {minArgs: 1, maxArgs: 1, usage: "info = sdp_info(answer_1)"},
 	"rtp_stop":  {minArgs: 1, maxArgs: 1, usage: "st = rtp_stop(rtp)"},
 
 	// Видео (videocmd.go)
@@ -67,7 +68,7 @@ var rtpSpecs = map[string]rtpSpec{
 }
 
 // rtpMustAssign — команды, результат которых обязательно сохранять в переменную
-var rtpMustAssign = map[string]bool{"rtp_open": true, "video_open": true}
+var rtpMustAssign = map[string]bool{"rtp_open": true, "video_open": true, "sdp_info": true}
 
 // rtpNoValue — команды, которые ничего не возвращают
 var rtpNoValue = map[string]bool{"rtp_start": true, "rtp_dtmf": true, "video_start": true, "video_pli": true}
@@ -216,6 +217,8 @@ func (executor *Executor) runRTP(label string, cmd Command) error {
 		return executor.rtpStart(label, cmd, options)
 	case "rtp_dtmf":
 		return executor.rtpDTMF(label, cmd, options)
+	case "sdp_info":
+		return executor.sdpInfo(label, cmd)
 	case "video_open":
 		return executor.videoOpen(label, cmd, options)
 	case "video_start":
@@ -292,39 +295,185 @@ func (executor *Executor) rtpOpen(label string, cmd Command, options map[string]
 
 	executor.rtpSessions[session.ID()] = session
 
-	handle, _ := json.Marshal(map[string]interface{}{
-		"id":   session.ID(),
-		"ip":   session.IP(),
-		"port": session.Port(),
-		"sdp":  session.Offer(),
-	})
-
-	srtpNote := ""
-
-	switch opts.SRTP {
-	case rtp.SRTPModeSDES:
-		srtpNote = ", SRTP sdes " + rtp.SRTPSuite
-
-		if opts.AnswerTo != "" {
-			srtpNote += " (ответ на offer: тег из offer, свой ключ)"
-		}
-	case rtp.SRTPModeDTLS:
-		setup := opts.DTLSSetup
-		if setup == "" {
-			setup = rtp.SetupActPass
-		}
-
-		srtpNote = ", SRTP dtls " + rtp.SRTPSuite + ", a=setup:" + setup
+	fields := map[string]interface{}{
+		"id":        session.ID(),
+		"ip":        session.IP(),
+		"port":      session.Port(),
+		"sdp":       session.Offer(),
+		"sdp_plain": session.PlainOffer(),
 	}
 
-	executor.tracef("[%s] rtp_open: сеанс %s, UDP %s:%d%s", label, session.ID(), session.IP(), session.Port(), srtpNote)
+	for name, value := range answerFields(opts.AnswerTo, session.Offer()) {
+		fields[name] = value
+	}
+
+	handle, _ := json.Marshal(fields)
+
+	executor.tracef("[%s] rtp_open: сеанс %s, UDP %s:%d%s", label, session.ID(), session.IP(), session.Port(), openNote(opts, session))
 
 	if cmd.VarName != "" {
 		executor.exprParser.vars.Set(cmd.VarName, string(handle))
-		executor.tracef("[%s] сеанс сохранён в переменную '%s' (поля id, ip, port, sdp)", label, cmd.VarName)
+		executor.tracef("[%s] сеанс сохранён в переменную '%s' (поля %s)", label, cmd.VarName, strings.Join(sortedFieldNames(fields), ", "))
 	}
 
 	return nil
+}
+
+// sdpInfo разбирает SDP (например sdp_answer MM) в поля для проверок сценария: proto, crypto (число a=crypto аудио),
+// fingerprint (1 — есть), acfg, csup, creq (значения аудио через "; ") и их число (acfg_count, csup_count, creq_count),
+// session_csup, session_creq и session_csup_count, session_creq_count — то же на уровне сессии (RFC 5939 §3.3)
+func (executor *Executor) sdpInfo(label string, cmd Command) error {
+	text, err := executor.exprParser.ResolveValue(cmd.RTPArgs[0])
+	if err != nil {
+		return fmt.Errorf("sdp_info: SDP: %w", err)
+	}
+
+	desc, err := sdp.Parse(text)
+	if err != nil {
+		return fmt.Errorf("sdp_info: %w", err)
+	}
+
+	audio, err := desc.Audio()
+	if err != nil {
+		return fmt.Errorf("sdp_info: %w", err)
+	}
+
+	fingerprint := 0
+	if audio.Fingerprint != "" {
+		fingerprint = 1
+	}
+
+	fields := map[string]interface{}{
+		"proto":              audio.Proto,
+		"crypto":             len(audio.Crypto),
+		"fingerprint":        fingerprint,
+		"acfg":               strings.Join(audio.ACfg, "; "),
+		"acfg_count":         len(audio.ACfg),
+		"csup":               strings.Join(audio.CSup, "; "),
+		"csup_count":         len(audio.CSup),
+		"creq":               strings.Join(audio.CReq, "; "),
+		"creq_count":         len(audio.CReq),
+		"session_csup":       strings.Join(desc.SessionCSup, "; "),
+		"session_csup_count": len(desc.SessionCSup),
+		"session_creq":       strings.Join(desc.SessionCReq, "; "),
+		"session_creq_count": len(desc.SessionCReq),
+	}
+
+	handle, _ := json.Marshal(fields)
+
+	executor.tracef("[%s] sdp_info: %s", label, string(handle))
+
+	if cmd.VarName != "" {
+		executor.exprParser.vars.Set(cmd.VarName, string(handle))
+	}
+
+	return nil
+}
+
+// answerFields — поля описателя сеанса, отвечающего на offer (для проверок offer MM в сценарии):
+// offer_proto — профиль m-строки аудио offer; offer_crypto — число a=crypto, a=fingerprint и a=setup в аудио-секции
+// offer вне a=acap; offer_pcfg, offer_tcap, offer_acap — число a=pcfg, профилей a=tcap и a=acap (RFC 5939);
+// acfg — a=acfg своего ответа (через "; ", пусто — строки нет). Без offer — пусто
+func answerFields(offer, own string) map[string]interface{} {
+	if offer == "" {
+		return nil
+	}
+
+	fields := map[string]interface{}{"offer_proto": "", "offer_crypto": 0, "offer_pcfg": 0, "offer_tcap": 0, "offer_acap": 0, "acfg": ""}
+
+	if desc, err := sdp.Parse(offer); err == nil {
+		if audio, err := desc.Audio(); err == nil {
+			crypto := len(audio.Crypto)
+
+			if audio.Fingerprint != "" {
+				crypto++
+			}
+
+			if audio.Setup != "" {
+				crypto++
+			}
+
+			fields["offer_proto"] = audio.Proto
+			fields["offer_crypto"] = crypto
+			fields["offer_pcfg"] = len(audio.PCfg)
+			fields["offer_tcap"] = len(audio.TCap)
+			fields["offer_acap"] = len(audio.ACap)
+		}
+	}
+
+	if desc, err := sdp.Parse(own); err == nil {
+		if audio, err := desc.Audio(); err == nil {
+			fields["acfg"] = strings.Join(audio.ACfg, "; ")
+		}
+	}
+
+	return fields
+}
+
+// sortedFieldNames — имена полей описателя по алфавиту (для лога)
+func sortedFieldNames(fields map[string]interface{}) []string {
+	names := make([]string, 0, len(fields))
+	for name := range fields {
+		names = append(names, name)
+	}
+
+	sort.Strings(names)
+
+	return names
+}
+
+// openNote описывает SDP сеанса для строки лога rtp_open: профиль m-строки, SRTP, ответ на offer и порчу ответа
+func openNote(opts rtp.OpenOptions, session *rtp.Session) string {
+	if opts.Offer != "" {
+		return ""
+	}
+
+	note := ", " + session.Transport()
+
+	switch opts.SRTP {
+	case rtp.SRTPModeSDES:
+		note += ", SRTP sdes " + rtp.SRTPSuite
+	case rtp.SRTPModeDTLS:
+		note += ", SRTP dtls " + rtp.SRTPSuite + ", a=setup:" + dtlsSetupOf(session.Offer())
+	}
+
+	if opts.AnswerTo != "" {
+		switch opts.SRTP {
+		case rtp.SRTPModeSDES:
+			note += " (ответ на offer: тег из offer, свой ключ)"
+		case rtp.SRTPModeDTLS:
+			note += " (ответ на offer: свой fingerprint)"
+		default:
+			note += " (ответ на offer без шифрования)"
+		}
+	}
+
+	if desc, err := sdp.Parse(session.Offer()); err == nil {
+		if audio, err := desc.Audio(); err == nil && len(audio.ACfg) > 0 {
+			note += ", RFC 5939 a=acfg:" + strings.Join(audio.ACfg, "; a=acfg:")
+		}
+	}
+
+	if opts.AnswerMangle != "" {
+		note += ", ответ НАМЕРЕННО испорчен: " + opts.AnswerMangle
+	}
+
+	return note
+}
+
+// dtlsSetupOf достаёт a=setup из своего SDP ("нет", если строки нет)
+func dtlsSetupOf(text string) string {
+	desc, err := sdp.Parse(text)
+	if err != nil {
+		return "нет"
+	}
+
+	audio, err := desc.Audio()
+	if err != nil || audio.Setup == "" {
+		return "нет"
+	}
+
+	return audio.Setup
 }
 
 func openOptionsFrom(options map[string]string) (rtp.OpenOptions, error) {
@@ -369,17 +518,55 @@ func openOptionsFrom(options map[string]string) (rtp.OpenOptions, error) {
 	}
 
 	if v, ok := options["offer"]; ok {
-		// offer удалённой стороны (например, sdp_offer от MM): тестер отвечает на него с шифрованием —
-		// a=crypto с тегом строки AES_CM_128_HMAC_SHA1_80 из offer и своим ключом
-		if opts.SRTP != rtp.SRTPModeSDES {
-			return opts, fmt.Errorf("offer задаётся только вместе с srtp = %q", rtp.SRTPModeSDES)
-		}
-
+		// offer удалённой стороны (например, sdp_offer от MM): тестер на него отвечает. Профиль m-строки — из offer;
+		// sdes — a=crypto с тегом строки AES_CM_128_HMAC_SHA1_80 из offer и своим ключом;
+		// dtls — свой a=fingerprint и a=setup (по умолчанию active); без srtp — ответ без шифрования.
+		// Offer RFC 5939 (a=pcfg) при srtp: выбирается потенциальная конфигурация SRTP, в ответе её профиль из a=tcap,
+		// a=acfg и крипто по a=acap; без srtp — ответ RTP/AVP без a=acfg (основная конфигурация, открытый RTP)
 		if v == "" {
 			return opts, fmt.Errorf("offer: пустой SDP")
 		}
 
 		opts.AnswerTo = v
+	}
+
+	if v, ok := options["transport"]; ok {
+		if !sdp.ValidTransport(v) {
+			return opts, fmt.Errorf("transport: %q, допустимо: %s", v, strings.Join(sdp.Transports, ", "))
+		}
+
+		opts.Transport = v
+	}
+
+	if v, ok := options["answer_mangle"]; ok {
+		if opts.AnswerTo == "" {
+			return opts, fmt.Errorf("answer_mangle задаётся только вместе с offer (портится ответ на offer)")
+		}
+
+		if !contains(rtp.Mangles, v) {
+			return opts, fmt.Errorf("answer_mangle: %q, допустимо: %s", v, strings.Join(rtp.Mangles, ", "))
+		}
+
+		opts.AnswerMangle = v
+	}
+
+	if v, ok := options["capneg"]; ok {
+		switch v {
+		case "true":
+			opts.CapNeg = true
+		case "false":
+		default:
+			return opts, fmt.Errorf("capneg: ожидается true или false, получено %q", v)
+		}
+	}
+
+	// a=creq как есть, в том числе пустое значение и мусор (негативные проверки MM)
+	if v, ok := options["creq"]; ok {
+		opts.CReq = []string{v}
+	}
+
+	if v, ok := options["session_creq"]; ok {
+		opts.SessionCReq = []string{v}
 	}
 
 	if v, ok := options["dtls_setup"]; ok {
@@ -542,6 +729,10 @@ func srtpStartNote(session *rtp.Session) string {
 
 	if stats := session.Stats(); stats.SRTPKeying == rtp.SRTPModeDTLS {
 		return fmt.Sprintf(", SRTP DTLS: роль %s, хэндшейк идёт в фоне, RTP пойдёт после него", stats.DTLSRole)
+	}
+
+	if session.SRTPFallback() {
+		return ", без шифрования: свой offer RTP/AVP с крипто, а в ответе крипто нет (best-effort SRTP, открытый RTP)"
 	}
 
 	switch {

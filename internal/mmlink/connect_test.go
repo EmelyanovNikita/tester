@@ -109,8 +109,8 @@ func TestAuthenticateSendsSessionAndInstance(t *testing.T) {
 
 func TestAuthenticateWithoutProtoMethod(t *testing.T) {
 	err := Authenticate(context.Background(), nil, map[string]protoloader.MethodInfo{}, "abc")
-	if err == nil || !strings.Contains(err.Error(), "CredentialsSend не найден") {
-		t.Fatalf("ожидалась ошибка «CredentialsSend не найден», получили: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "CredentialsSend (API v1) или Connect (API v2) не найден") {
+		t.Fatalf("ожидалась ошибка «CredentialsSend (API v1) или Connect (API v2) не найден», получили: %v", err)
 	}
 }
 

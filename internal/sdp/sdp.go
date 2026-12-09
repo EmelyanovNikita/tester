@@ -38,6 +38,24 @@ type Media struct {
 	Fingerprint     string
 	// Setup — роль DTLS из a=setup (actpass, active, passive); пусто, если строки нет
 	Setup string
+	// Согласование возможностей SDP (RFC 5939): TCap — профили a=tcap по номеру (несколько профилей в одной
+	// строке получают номера N, N+1, ...), ACap — атрибут из a=acap по номеру («crypto:1 AES_... inline:...»),
+	// PCfg — потенциальные конфигурации a=pcfg, ACfg — значения a=acfg как есть (в ответе)
+	TCap map[int]string
+	ACap map[int]string
+	PCfg []CapConfig
+	ACfg []string
+	// CSup и CReq — значения a=csup и a=creq уровня media (RFC 5939 §3.3), как есть
+	CSup []string
+	CReq []string
+}
+
+// CapConfig — потенциальная конфигурация a=pcfg:<num> t=<список> a=<альтернативы> (RFC 5939 §3.5.1).
+// T — номера tcap (альтернативы); A — альтернативы набора атрибутов: "a=1|2" — [[1] [2]], "a=1,2" — [[1 2]]
+type CapConfig struct {
+	Num int
+	T   []int
+	A   [][]int
 }
 
 // CryptoLine — одна строка a=crypto:<tag> <suite> inline:<key>
@@ -50,6 +68,9 @@ type CryptoLine struct {
 // Description — разобранный SDP
 type Description struct {
 	Media []Media
+	// SessionCSup и SessionCReq — значения a=csup и a=creq уровня сессии (RFC 5939 §3.3), как есть
+	SessionCSup []string
+	SessionCReq []string
 }
 
 // Статические payload type (RFC 3551), для которых rtpmap можно не указывать
@@ -129,17 +150,18 @@ func Parse(text string) (*Description, error) {
 						current.RTCPPort = n
 					}
 				}
-			case name == "crypto" && current != nil:
-				if line, ok := parseCrypto(arg); ok {
-					current.Crypto = append(current.Crypto, line)
-				}
-			case name == "fingerprint" && current != nil:
-				if fields := strings.Fields(arg); len(fields) >= 2 {
-					current.FingerprintAlgo = fields[0]
-					current.Fingerprint = fields[1]
-				}
-			case name == "setup" && current != nil:
-				current.Setup = strings.TrimSpace(arg)
+			case (name == "crypto" || name == "fingerprint" || name == "setup") && current != nil:
+				current.applyCryptoAttr(name, arg)
+			case (name == "tcap" || name == "acap" || name == "pcfg" || name == "acfg") && current != nil:
+				current.applyCapAttr(name, arg)
+			case name == "csup" && current == nil:
+				desc.SessionCSup = append(desc.SessionCSup, arg)
+			case name == "creq" && current == nil:
+				desc.SessionCReq = append(desc.SessionCReq, arg)
+			case name == "csup":
+				current.CSup = append(current.CSup, arg)
+			case name == "creq":
+				current.CReq = append(current.CReq, arg)
 			case name == "ptime" && current != nil:
 				if n, err := strconv.Atoi(strings.TrimSpace(arg)); err == nil && n > 0 {
 					current.PTime = n
@@ -177,6 +199,134 @@ func Parse(text string) (*Description, error) {
 	return desc, nil
 }
 
+// applyCryptoAttr учитывает a=crypto, a=fingerprint или a=setup (name — имя атрибута, arg — значение)
+func (media *Media) applyCryptoAttr(name, arg string) {
+	switch name {
+	case "crypto":
+		if line, ok := parseCrypto(arg); ok {
+			media.Crypto = append(media.Crypto, line)
+		}
+	case "fingerprint":
+		if fields := strings.Fields(arg); len(fields) >= 2 {
+			media.FingerprintAlgo = fields[0]
+			media.Fingerprint = fields[1]
+		}
+	case "setup":
+		media.Setup = strings.TrimSpace(arg)
+	}
+}
+
+// applyCapAttr учитывает атрибуты RFC 5939: a=tcap, a=acap, a=pcfg, a=acfg; некорректные пропускаются
+func (media *Media) applyCapAttr(name, arg string) {
+	arg = strings.TrimSpace(arg)
+
+	switch name {
+	case "tcap":
+		fields := strings.Fields(arg)
+		if len(fields) < 2 {
+			return
+		}
+
+		if num, err := strconv.Atoi(fields[0]); err == nil && num > 0 {
+			for i, proto := range fields[1:] {
+				media.TCap[num+i] = proto
+			}
+		}
+	case "acap":
+		numText, attr, ok := strings.Cut(arg, " ")
+		if num, err := strconv.Atoi(numText); ok && err == nil && num > 0 {
+			media.ACap[num] = strings.TrimSpace(attr)
+		}
+	case "pcfg":
+		if cfg, ok := parseCapConfig(arg); ok {
+			media.PCfg = append(media.PCfg, cfg)
+		}
+	case "acfg":
+		media.ACfg = append(media.ACfg, arg)
+	}
+}
+
+// parseCapConfig разбирает "<num> [t=1,2] [a=1|2,3]". Квадратные скобки (необязательные атрибуты) и минус
+// (удаление атрибута) тестеру не нужны: снимаются, номера учитываются как есть; прочие параметры пропускаются
+func parseCapConfig(arg string) (CapConfig, bool) {
+	fields := strings.Fields(arg)
+	if len(fields) == 0 {
+		return CapConfig{}, false
+	}
+
+	num, err := strconv.Atoi(fields[0])
+	if err != nil || num < 1 {
+		return CapConfig{}, false
+	}
+
+	cfg := CapConfig{Num: num}
+	clean := strings.NewReplacer("[", "", "]", "", "-", "")
+
+	for _, field := range fields[1:] {
+		key, value, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+
+		value = clean.Replace(value)
+
+		switch key {
+		case "t":
+			for _, alt := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == '|' }) {
+				if n, err := strconv.Atoi(alt); err == nil {
+					cfg.T = append(cfg.T, n)
+				}
+			}
+		case "a":
+			for _, alt := range strings.Split(value, "|") {
+				var set []int
+
+				for _, item := range strings.Split(alt, ",") {
+					if n, err := strconv.Atoi(item); err == nil {
+						set = append(set, n)
+					}
+				}
+
+				if len(set) > 0 {
+					cfg.A = append(cfg.A, set)
+				}
+			}
+		}
+	}
+
+	return cfg, true
+}
+
+// WithCapConfig возвращает копию секции, в которой выбрана потенциальная конфигурация RFC 5939: профиль m-строки —
+// из a=tcap номер t (0 — профиль не меняется), крипто-атрибуты (a=crypto, a=fingerprint, a=setup) — из a=acap с
+// номерами acaps вместо атрибутов самой секции. Ошибка — номера нет в секции
+func (media Media) WithCapConfig(t int, acaps []int) (Media, error) {
+	derived := media
+	derived.Crypto = nil
+	derived.FingerprintAlgo, derived.Fingerprint, derived.Setup = "", "", ""
+
+	if t != 0 {
+		proto, ok := media.TCap[t]
+		if !ok {
+			return Media{}, fmt.Errorf("sdp: нет a=tcap с номером %d", t)
+		}
+
+		derived.Proto = proto
+	}
+
+	for _, num := range acaps {
+		attr, ok := media.ACap[num]
+		if !ok {
+			return Media{}, fmt.Errorf("sdp: нет a=acap с номером %d", num)
+		}
+
+		name, arg, _ := strings.Cut(attr, ":")
+		derived.applyCryptoAttr(strings.TrimSpace(name), arg)
+	}
+
+	return derived, nil
+}
+
 // parseMediaLine разбирает "audio 12352 RTP/AVP 0 8"
 func parseMediaLine(value string) (Media, error) {
 	fields := strings.Fields(value)
@@ -198,6 +348,8 @@ func parseMediaLine(value string) (Media, error) {
 		Proto:  fields[2],
 		Codecs: map[int]Codec{},
 		Fmtp:   map[int]string{},
+		TCap:   map[int]string{},
+		ACap:   map[int]string{},
 	}
 
 	for _, format := range fields[3:] {
@@ -309,19 +461,59 @@ type PayloadCodec struct {
 	Fmtp string // параметры для a=fmtp (например "0-15" у telephone-event); пусто — строки нет
 }
 
-// Offer — параметры аудио-предложения, которое собирает тестер
+// Профили m-строки (транспорт), которые тестер умеет ставить в свой SDP
+const (
+	TransportAVP     = "RTP/AVP"
+	TransportSAVP    = "RTP/SAVP"
+	TransportTLSSAVP = "UDP/TLS/RTP/SAVP"
+)
+
+// Transports — допустимые значения Offer.Transport (варианты с F — для проверки отказа MM)
+var Transports = []string{TransportAVP, TransportSAVP, TransportTLSSAVP, "RTP/AVPF", "RTP/SAVPF", "UDP/TLS/RTP/SAVPF"}
+
+// ValidTransport — профиль m-строки из списка Transports (регистр важен: SDP его не меняет)
+func ValidTransport(transport string) bool {
+	for _, t := range Transports {
+		if t == transport {
+			return true
+		}
+	}
+
+	return false
+}
+
+// IsAVP — открытый профиль RTP/AVP или RTP/AVPF: в нём a=crypto и a=fingerprint — «best-effort SRTP»,
+// и ответ без них означает открытый RTP на том же порту
+func IsAVP(transport string) bool {
+	return strings.EqualFold(transport, TransportAVP) || strings.EqualFold(transport, "RTP/AVPF")
+}
+
+// Offer — параметры аудио-SDP, которое собирает тестер (и offer, и answer на offer удалённой стороны)
 type Offer struct {
 	IP     string
 	Port   int
 	Codecs []PayloadCodec
 	PTime  int
-	// Crypto — строки a=crypto для SDES; m-строка при этом остаётся RTP/AVP (так же делает MM)
+	// Version — версия сеанса в o= (у re-INVITE она больше, чем у первого offer); 0 по умолчанию
+	Version int
+	// Transport — профиль m-строки; пусто — RTP/AVP
+	Transport string
+	// Crypto — строки a=crypto для SDES (в порядке вывода)
 	Crypto []CryptoLine
 	// FingerprintAlgo и Fingerprint — a=fingerprint:<algo> <hex> для DTLS-SRTP (RFC 8122); пусто — строки нет.
-	// Setup — a=setup:<роль> (actpass, active, passive); печатается только вместе с fingerprint
+	// Setup — a=setup:<роль> (actpass, active, passive); пусто — строки нет. Печатается и без fingerprint:
+	// так тестер собирает заведомо неверный DTLS-ответ
 	FingerprintAlgo string
 	Fingerprint     string
 	Setup           string
+	// ACfg — значения a=acfg (RFC 5939: выбранная потенциальная конфигурация в ответе), по строке на каждое
+	ACfg []string
+	// CapTransport — offer RFC 5939: не пусто — Crypto/Fingerprint/Setup уходят не в основную конфигурацию,
+	// а в a=acap, профиль SRTP — в a=tcap:1 <CapTransport>, a=pcfg:1 t=1 a=... (основная конфигурация — Transport)
+	CapTransport string
+	// SessionCReq и CReq — значения a=creq (RFC 5939 §3.3.2) уровня сессии и аудио, по строке на каждое, как есть
+	SessionCReq []string
+	CReq        []string
 }
 
 // String собирает SDP в формате с CRLF
@@ -334,11 +526,21 @@ func (offer Offer) String() string {
 	}
 
 	fmt.Fprintf(&b, "v=0\r\n")
-	fmt.Fprintf(&b, "o=tester 0 0 IN IP4 %s\r\n", offer.IP)
+	fmt.Fprintf(&b, "o=tester 0 %d IN IP4 %s\r\n", offer.Version, offer.IP)
 	fmt.Fprintf(&b, "s=-\r\n")
 	fmt.Fprintf(&b, "c=IN IP4 %s\r\n", offer.IP)
 	fmt.Fprintf(&b, "t=0 0\r\n")
-	fmt.Fprintf(&b, "m=audio %d RTP/AVP %s\r\n", offer.Port, strings.Join(payloads, " "))
+
+	for _, creq := range offer.SessionCReq {
+		fmt.Fprintf(&b, "a=creq:%s\r\n", creq)
+	}
+
+	transport := offer.Transport
+	if transport == "" {
+		transport = TransportAVP
+	}
+
+	fmt.Fprintf(&b, "m=audio %d %s %s\r\n", offer.Port, transport, strings.Join(payloads, " "))
 
 	for _, c := range offer.Codecs {
 		if c.Channels > 1 {
@@ -356,21 +558,77 @@ func (offer Offer) String() string {
 		fmt.Fprintf(&b, "a=ptime:%d\r\n", offer.PTime)
 	}
 
-	for _, c := range offer.Crypto {
-		fmt.Fprintf(&b, "a=crypto:%d %s inline:%s\r\n", c.Tag, c.Suite, c.KeyB64)
+	for _, cfg := range offer.ACfg {
+		fmt.Fprintf(&b, "a=acfg:%s\r\n", cfg)
 	}
 
-	if offer.Fingerprint != "" {
-		fmt.Fprintf(&b, "a=fingerprint:%s %s\r\n", offer.FingerprintAlgo, offer.Fingerprint)
+	for _, creq := range offer.CReq {
+		fmt.Fprintf(&b, "a=creq:%s\r\n", creq)
+	}
 
-		if offer.Setup != "" {
-			fmt.Fprintf(&b, "a=setup:%s\r\n", offer.Setup)
-		}
+	if offer.CapTransport != "" {
+		offer.writeCapNeg(&b)
+	} else {
+		offer.writeCrypto(&b)
 	}
 
 	fmt.Fprintf(&b, "a=sendrecv\r\n")
 
 	return b.String()
+}
+
+// writeCrypto печатает a=crypto, a=fingerprint и a=setup основной конфигурации
+func (offer Offer) writeCrypto(b *strings.Builder) {
+	for _, c := range offer.Crypto {
+		fmt.Fprintf(b, "a=crypto:%d %s inline:%s\r\n", c.Tag, c.Suite, c.KeyB64)
+	}
+
+	if offer.Fingerprint != "" {
+		fmt.Fprintf(b, "a=fingerprint:%s %s\r\n", offer.FingerprintAlgo, offer.Fingerprint)
+	}
+
+	if offer.Setup != "" {
+		fmt.Fprintf(b, "a=setup:%s\r\n", offer.Setup)
+	}
+}
+
+// writeCapNeg печатает offer RFC 5939: a=tcap:1 <CapTransport>, крипто — в a=acap:1..N, одна a=pcfg:1 t=1:
+// SDES — альтернативы a=1|2|..., DTLS — a=fingerprint и a=setup вместе (a=1,2)
+func (offer Offer) writeCapNeg(b *strings.Builder) {
+	var (
+		attrs []string
+		sep   = "|"
+	)
+
+	for _, c := range offer.Crypto {
+		attrs = append(attrs, fmt.Sprintf("crypto:%d %s inline:%s", c.Tag, c.Suite, c.KeyB64))
+	}
+
+	if offer.Fingerprint != "" || offer.Setup != "" {
+		sep = ","
+
+		if offer.Fingerprint != "" {
+			attrs = append(attrs, fmt.Sprintf("fingerprint:%s %s", offer.FingerprintAlgo, offer.Fingerprint))
+		}
+
+		if offer.Setup != "" {
+			attrs = append(attrs, "setup:"+offer.Setup)
+		}
+	}
+
+	fmt.Fprintf(b, "a=tcap:1 %s\r\n", offer.CapTransport)
+
+	nums := make([]string, len(attrs))
+	for i, attr := range attrs {
+		fmt.Fprintf(b, "a=acap:%d %s\r\n", i+1, attr)
+		nums[i] = strconv.Itoa(i + 1)
+	}
+
+	if len(nums) > 0 {
+		fmt.Fprintf(b, "a=pcfg:1 t=1 a=%s\r\n", strings.Join(nums, sep))
+	} else {
+		fmt.Fprintf(b, "a=pcfg:1 t=1\r\n")
+	}
 }
 
 // VideoSection — раздел m=video, который тестер добавляет к своему SDP

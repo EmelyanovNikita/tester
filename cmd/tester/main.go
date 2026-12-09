@@ -63,6 +63,10 @@ type Config struct {
 	ProtoFiles  []string         `json:"proto_files"`
 	LocalServer GRPCServerConfig `json:"local_server"`
 
+	// MMServer — адрес gRPC-сервера MM для API v2: тестер подключается сам (Connect API v2), не дожидаясь, пока MM
+	// вызовет Connect на local_server (так работает только API v1). Не задан — подключение по схеме API v1.
+	MMServer GRPCServerConfig `json:"mm_server"`
+
 	// Scenarios — сценарии для запуска: файлы или папки (из папки берутся файлы .txt и .en по алфавиту).
 	// Используется, если сценарии не заданы флагом -s. Относительные пути отсчитываются от текущей папки.
 	Scenarios []string `json:"scenarios"`
@@ -465,6 +469,12 @@ func main() {
 
 	server := &sswServer{link: link, events: bus, methods: protoData.Methods}
 	go server.serve(cfg.LocalServer.Address, cfg.LocalServer.Port)
+
+	// API v2: MM сам не подключается к потребителю — тестер подключается к mm_server сразу
+	if cfg.MMServer.Address != "" && cfg.MMServer.Port != 0 {
+		log.Printf("MM server (API v2): %s:%d", cfg.MMServer.Address, cfg.MMServer.Port)
+		link.OnConnect(mmlink.Params{SessionID: "v2", Address: cfg.MMServer.Address, Port: cfg.MMServer.Port})
+	}
 
 	if loadEnabled {
 		finish(runLoadMode(link, bus, rtpFactory, scenarios, protoData, startDelay, loadOpts))

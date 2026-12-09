@@ -104,12 +104,24 @@ type OpenOptions struct {
 	// SRTP: "" — обычный RTP; "sdes" — SRTP AES_CM_128_HMAC_SHA1_80, свой ключ уходит в offer строкой a=crypto;
 	// "dtls" — DTLS-SRTP: в offer a=fingerprint своего сертификата и a=setup, ключи выводятся из DTLS-хэндшейка
 	SRTP string
-	// DTLSSetup — свой a=setup при SRTP "dtls": actpass (по умолчанию), active или passive
+	// DTLSSetup — свой a=setup при SRTP "dtls": actpass, active или passive. По умолчанию actpass в своём offer
+	// и active в ответе на offer (RFC 5763 §5); actpass в ответе — заведомо неверный ответ (MM должен отказать)
 	DTLSSetup string
-	// AnswerTo — SDP-offer удалённой стороны, на который тестер отвечает (только при SRTP "sdes").
-	// Тогда в своём SDP a=crypto идёт с тегом строки AES_CM_128_HMAC_SHA1_80 из этого offer и со своим ключом.
-	// Пусто — тестер сам предлагает a=crypto с тегом 1.
+	// AnswerTo — SDP-offer удалённой стороны, на который тестер отвечает; пусто — тестер сам offerer.
+	// Свой SDP тогда — ответ: профиль m-строки из offer (если Transport пуст); при SRTP "sdes" a=crypto с тегом
+	// строки AES_CM_128_HMAC_SHA1_80 из offer и своим ключом; при "dtls" свой a=fingerprint и a=setup
+	// (offer обязан содержать a=fingerprint); без SRTP — ответ без крипто-атрибутов.
 	AnswerTo string
+	// Transport — профиль m-строки своего SDP (sdp.Transports); пусто — RTP/AVP, а при AnswerTo — профиль offer
+	Transport string
+	// AnswerMangle — порча ответа на offer для негативных проверок (Mangles); только вместе с AnswerTo
+	AnswerMangle string
+	// CapNeg — свой offer по RFC 5939 (только при SRTP, без AnswerTo и Transport): основная конфигурация RTP/AVP
+	// без крипто, SRTP — в a=tcap (RTP/SAVP для sdes, UDP/TLS/RTP/SAVP для dtls), a=acap и a=pcfg:1
+	CapNeg bool
+	// SessionCReq и CReq — строки a=creq своего offer (RFC 5939 §3.3.2) уровня сессии и аудио, значения как есть
+	SessionCReq []string
+	CReq        []string
 }
 
 var sessionCounter atomic.Uint64
@@ -140,55 +152,97 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 	}
 
 	var (
-		srtpKey string
-		dtlsS   *dtlsSession
-		localFP string
+		srtpKey    string
+		cryptoList []sdp.CryptoLine
+		dtlsS      *dtlsSession
+		localFP    string
+		answerTo   *sdp.Media
 	)
 
 	if opts.SRTP != SRTPModeDTLS && opts.DTLSSetup != "" {
 		return nil, errors.New("rtp: dtls_setup задаётся только вместе с srtp = \"dtls\"")
 	}
 
-	if opts.AnswerTo != "" && opts.SRTP != SRTPModeSDES {
-		return nil, errors.New("rtp: offer задаётся только вместе с srtp = \"sdes\" (ответ без шифрования — rtp_open без srtp)")
+	if opts.Offer != "" && (opts.SRTP != "" || opts.AnswerTo != "" || opts.Transport != "") {
+		return nil, errors.New("rtp: srtp, offer и transport нельзя сочетать с готовым SDP")
 	}
 
-	// тег своей строки a=crypto: при своём offer — 1, при ответе — тег выбранной строки из offer
-	cryptoTag := sdesTag
+	if err := checkCapNeg(opts); err != nil {
+		return nil, err
+	}
+
+	if opts.AnswerTo != "" {
+		var err error
+
+		if answerTo, err = offerAudio(opts.AnswerTo); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := checkMangle(opts.AnswerMangle, opts.SRTP, answerTo != nil); err != nil {
+		return nil, err
+	}
+
+	// offer RFC 5939 (a=pcfg) и ответ с SRTP: выбираем потенциальную конфигурацию SRTP, дальше отвечаем на неё
+	// (профиль m-строки — из a=tcap, крипто удалённой стороны — из a=acap) и добавляем a=acfg (RFC 5939 §3.6.2)
+	var (
+		choice *capChoice
+		acfg   []string
+	)
+
+	if answerTo != nil && opts.SRTP != "" && len(answerTo.PCfg) > 0 {
+		var (
+			derived *sdp.Media
+			err     error
+		)
+
+		if choice, derived, err = chooseCapConfig(answerTo, opts.SRTP); err != nil {
+			return nil, err
+		}
+
+		acfg = acfgLines(answerTo, choice, opts.AnswerMangle)
+		answerTo = derived
+	} else if isACfgMangle(opts.AnswerMangle) {
+		return nil, fmt.Errorf("rtp: answer_mangle %q: в offer нет a=pcfg (RFC 5939)", opts.AnswerMangle)
+	}
+
+	transport, err := chooseTransport(opts.Transport, answerTo)
+	if err != nil {
+		return nil, err
+	}
 
 	switch opts.SRTP {
 	case "":
 	case SRTPModeSDES:
-		if opts.Offer != "" {
-			return nil, errors.New("rtp: srtp нельзя сочетать с готовым SDP")
-		}
-
-		var err error
-
-		if opts.AnswerTo != "" {
-			if cryptoTag, err = answerCryptoTag(opts.AnswerTo); err != nil {
-				return nil, err
-			}
-		}
-
 		if srtpKey, err = GenSDESKey(); err != nil {
 			return nil, err
 		}
+
+		// при своём offer — строка с тегом 1, при ответе — тег выбранной строки из offer (или испорченный)
+		cryptoList = []sdp.CryptoLine{{Tag: sdesTag, Suite: SRTPSuite, KeyB64: srtpKey}}
+
+		if answerTo != nil {
+			if cryptoList, err = sdesAnswerLines(answerTo, srtpKey, opts.AnswerMangle); err != nil {
+				return nil, err
+			}
+		}
 	case SRTPModeDTLS:
-		if opts.Offer != "" {
-			return nil, errors.New("rtp: srtp нельзя сочетать с готовым SDP")
+		if answerTo != nil && answerTo.Fingerprint == "" {
+			return nil, errors.New("rtp: в offer нет a=fingerprint, ответить DTLS-SRTP нельзя")
 		}
 
 		setup := opts.DTLSSetup
 		if setup == "" {
 			setup = SetupActPass
+
+			if answerTo != nil {
+				setup = SetupActive
+			}
 		}
 
 		if !ValidSetup(setup) {
 			return nil, fmt.Errorf("rtp: dtls_setup: %q, допустимо %s, %s или %s", setup, SetupActPass, SetupActive, SetupPassive)
 		}
-
-		var err error
 
 		if _, localFP, err = DTLSCertificate(); err != nil {
 			return nil, err
@@ -209,10 +263,7 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 		}
 	}
 
-	var (
-		conn *net.UDPConn
-		err  error
-	)
+	var conn *net.UDPConn
 
 	if opts.Port != 0 {
 		conn, err = listenUDP(ip, opts.Port)
@@ -227,16 +278,22 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 	}
 
 	session := &Session{
-		id:       strconv.FormatUint(sessionCounter.Add(1), 10),
-		conn:     conn,
-		ip:       ip,
-		port:     conn.LocalAddr().(*net.UDPAddr).Port,
-		ptime:    ptime,
-		done:     make(chan struct{}),
-		dtmfJobs: make(chan *dtmfJob),
-		dtmfPT:   -1,
-		srtpKey:  srtpKey,
-		dtls:     dtlsS,
+		id:        strconv.FormatUint(sessionCounter.Add(1), 10),
+		conn:      conn,
+		ip:        ip,
+		port:      conn.LocalAddr().(*net.UDPAddr).Port,
+		ptime:     ptime,
+		done:      make(chan struct{}),
+		dtmfJobs:  make(chan *dtmfJob),
+		dtmfPT:    -1,
+		srtpKey:   srtpKey,
+		dtls:      dtlsS,
+		transport: transport,
+		answerer:  answerTo != nil,
+		capChoice: choice,
+		// ответ RTP/AVP без a=acfg на offer RFC 5939 — ответ на основную конфигурацию: открытый RTP,
+		// свои a=crypto/a=fingerprint в нём удалённая сторона игнорирует (RFC 4568 §6)
+		capPlain: choice != nil && len(acfg) == 0 && sdp.IsAVP(transport),
 	}
 
 	session.owner = f
@@ -247,24 +304,69 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 	}
 
 	session.offer = opts.Offer
+	session.plainOffer = opts.Offer
+
 	if session.offer == "" {
 		offer := sdp.Offer{IP: ip, Port: session.port, Codecs: payloads, PTime: ptime}
 
-		if srtpKey != "" {
-			offer.Crypto = []sdp.CryptoLine{{Tag: cryptoTag, Suite: SRTPSuite, KeyB64: srtpKey}}
-		}
+		// тот же порт и кодеки без крипто, RTP/AVP, версия o= на 1 больше: re-INVITE без шифрования
+		plain := offer
+		plain.Version = 1
+		session.plainOffer = plain.String()
+
+		offer.Transport = transport
+		offer.Crypto = cryptoList
 
 		if dtlsS != nil {
-			// a=crypto в DTLS-offer не кладём: MM при наличии a=crypto выбирает SDES и игнорирует fingerprint
+			// a=crypto в DTLS-SDP не кладём: MM при наличии a=crypto выбирает SDES (а при UDP/TLS/RTP/SAVP отказывает)
 			offer.FingerprintAlgo = FingerprintAlgo
 			offer.Fingerprint = localFP
 			offer.Setup = dtlsS.setup
+
+			switch opts.AnswerMangle {
+			case MangleNoFingerprint:
+				offer.FingerprintAlgo, offer.Fingerprint = "", ""
+			case MangleNoSetup:
+				offer.Setup = ""
+			case MangleFingerprintWrong:
+				offer.Fingerprint = wrongFingerprint(localFP)
+			}
+		}
+
+		offer.ACfg = acfg
+		offer.SessionCReq = opts.SessionCReq
+		offer.CReq = opts.CReq
+
+		if opts.CapNeg {
+			offer.CapTransport = sdp.TransportSAVP
+
+			if dtlsS != nil {
+				offer.CapTransport = sdp.TransportTLSSAVP
+			}
 		}
 
 		session.offer = offer.String()
 	}
 
 	return session, nil
+}
+
+// checkCapNeg проверяет параметры своего offer RFC 5939: CapNeg — только при SRTP в своём offer RTP/AVP,
+// a=creq — только в offer RFC 5939
+func checkCapNeg(opts OpenOptions) error {
+	if (len(opts.CReq) > 0 || len(opts.SessionCReq) > 0) && !opts.CapNeg {
+		return errors.New("rtp: creq и session_creq задаются только вместе с capneg = true")
+	}
+
+	if !opts.CapNeg {
+		return nil
+	}
+
+	if opts.SRTP == "" || opts.AnswerTo != "" || opts.Offer != "" || (opts.Transport != "" && !sdp.IsAVP(opts.Transport)) {
+		return errors.New("rtp: capneg — только для своего offer RTP/AVP с srtp = \"sdes\" или \"dtls\"")
+	}
+
+	return nil
 }
 
 // assignPayloadTypes раздаёт payload type: статические — как положено кодеку, telephone-event — заданный, остальные — с 96
@@ -453,6 +555,15 @@ type Session struct {
 	port  int
 	ptime int
 	offer string
+	// plainOffer — тот же SDP без крипто (см. PlainOffer)
+	plainOffer string
+	// transport — профиль m-строки своего SDP; answerer — сеанс отвечает на offer удалённой стороны
+	transport string
+	answerer  bool
+	// capChoice — выбранная потенциальная конфигурация offer RFC 5939 (nil — offer без a=pcfg или ответ без SRTP);
+	// capPlain — ответ RTP/AVP без a=acfg на такой offer: поток открытый
+	capChoice *capChoice
+	capPlain  bool
 
 	done     chan struct{}
 	dtmfJobs chan *dtmfJob
@@ -476,6 +587,7 @@ type Session struct {
 	srtpRx       *srtp.Context
 	srtpRxTag    int
 	remoteCrypto bool // удалённая сторона прислала a=crypto, а у нас SRTP выключен: поток идёт без шифрования
+	srtpFallback bool // SRTP предложен в offer RTP/AVP, ответ без крипто: поток идёт без шифрования
 
 	// DTLS-SRTP: nil, если srtp не "dtls". srtpTx/srtpRx при DTLS выставляет горутина хэндшейка до закрытия
 	// dtls.ready; горутины отправки и приёма читают их только после этого
@@ -520,8 +632,15 @@ func (s *Session) IP() string { return s.ip }
 // Port — локальный порт
 func (s *Session) Port() int { return s.port }
 
-// Offer — SDP, который нужно отправить MM
+// Offer — SDP, который нужно отправить MM (offer или, если сеанс отвечает на offer, answer)
 func (s *Session) Offer() string { return s.offer }
+
+// PlainOffer — SDP того же порта и кодеков без a=crypto, a=fingerprint и a=setup, профиль RTP/AVP, версия o= 1:
+// re-INVITE без шифрования. Для готового SDP — он сам
+func (s *Session) PlainOffer() string { return s.plainOffer }
+
+// Transport — профиль m-строки своего SDP
+func (s *Session) Transport() string { return s.transport }
 
 // RecordPath — файл, в который идёт запись (с подставленным номером сеанса); пусто, если записи нет
 func (s *Session) RecordPath() string {
@@ -562,7 +681,21 @@ func (s *Session) Start(opts StartOptions) error {
 		rxCrypto       sdp.CryptoLine
 	)
 
-	if s.srtpKey != "" {
+	// best-effort SRTP: свой offer RTP/AVP с крипто, а ответ без него — открытый RTP на том же порту
+	// (RFC 3264: answerer без SRTP игнорирует a=crypto/a=fingerprint; так отвечает MM при srtp disabled)
+	fallback := s.bestEffortFallback(audio)
+
+	// ответ на offer RFC 5939 с выбранной конфигурацией SRTP: крипто удалённой стороны — из её a=acap
+	if s.answerer && s.capChoice != nil && !fallback {
+		derived, err := audio.WithCapConfig(s.capChoice.tcap, s.capChoice.acaps)
+		if err != nil {
+			return fmt.Errorf("rtp: offer RFC 5939: %w", err)
+		}
+
+		audio = &derived
+	}
+
+	if s.srtpKey != "" && !fallback {
 		if srtpRx, rxCrypto, err = NewSRTPFromCrypto(audio.Crypto, SRTPSuite); err != nil {
 			return fmt.Errorf("rtp: %w", err)
 		}
@@ -572,7 +705,7 @@ func (s *Session) Start(opts StartOptions) error {
 		}
 	}
 
-	if s.dtls != nil {
+	if s.dtls != nil && !fallback {
 		if audio.Fingerprint == "" {
 			return errors.New("rtp: dtls: в SDP удалённой стороны нет a=fingerprint")
 		}
@@ -675,6 +808,12 @@ func (s *Session) Start(opts StartOptions) error {
 	s.srtpTx = srtpTx
 	s.srtpRx = srtpRx
 	s.remoteCrypto = srtpRx == nil && len(audio.Crypto) > 0
+	s.srtpFallback = fallback
+
+	if fallback {
+		// DTLS-хэндшейка не будет: сеанс работает как открытый
+		s.dtls = nil
+	}
 
 	if srtpRx != nil {
 		s.stats.SRTP = SRTPSuite
@@ -1150,6 +1289,37 @@ func (s *Session) DTLSResult(timeout time.Duration) error {
 	case <-time.After(timeout):
 		return fmt.Errorf("dtls: хэндшейк не закончился за %v", timeout)
 	}
+}
+
+// bestEffortFallback — свой SDP был offer RTP/AVP с a=crypto или a=fingerprint, а в ответе крипто нет:
+// поток идёт без шифрования. При RTP/SAVP, UDP/TLS/RTP/SAVP и при ответе на чужой offer отката нет
+func (s *Session) bestEffortFallback(audio *sdp.Media) bool {
+	if s.answerer {
+		return s.capPlain
+	}
+
+	if !sdp.IsAVP(s.transport) {
+		return false
+	}
+
+	if s.srtpKey != "" {
+		return len(audio.Crypto) == 0
+	}
+
+	if s.dtls != nil {
+		return audio.Fingerprint == ""
+	}
+
+	return false
+}
+
+// SRTPFallback — SRTP был предложен в offer RTP/AVP, но ответ пришёл без крипто, и поток идёт открытым;
+// или ответ RTP/AVP без a=acfg на offer RFC 5939 (основная конфигурация — открытый RTP)
+func (s *Session) SRTPFallback() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.srtpFallback
 }
 
 // SRTPInfo описывает шифрование потока для лога: профиль и тег строки a=crypto удалённой стороны

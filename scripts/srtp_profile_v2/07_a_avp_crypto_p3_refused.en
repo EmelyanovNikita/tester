@@ -1,0 +1,22 @@
+# API v2 (ChannelCreate): плечо A RTP/AVP + a=crypto, профиль 3 (mandatory) → отказ (крипто в AVP не считается)
+# Запуск: ./tester -p config/config_v2.json -s scripts/srtp_profile_v2/07_a_avp_crypto_p3_refused.en --continue-on-error
+# MM — конфиг support/mm/configs/tester_v2 (потребитель consumer_1/instance_1, API version 2; профили 1-5 как в tester).
+# В API v2 MM реализует только ChannelCreate/ContextCreate: ChannelMediaUpdate/ChannelDestroy — заглушки, поэтому
+#   ответ на offer MM (плечо B) передать нельзя, каналы не уничтожаются (Connect с discard_objects чистит их при
+#   следующем прогоне).
+
+profile = "3"
+
+resp = ContextCreate()
+context_id = resp.context_id
+
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes")
+log("offer тестера:", rtp_a.sdp)
+resp_a = ChannelCreate(profile, "", "", context_id, rtp_a.sdp)
+log("ChannelCreate:", resp_a.status.code)
+
+if resp_a.status.code != REPLY_CODE_INVALID_SDP {
+    fail("ChannelCreate: ожидался REPLY_CODE_INVALID_SDP, получен", resp_a.status.code)
+} else {
+    log("ОК 07_a_avp_crypto_p3_refused.en: отказ REPLY_CODE_INVALID_SDP")
+}

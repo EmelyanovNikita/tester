@@ -18,6 +18,11 @@ import (
 const (
 	credentialsMethod = "CredentialsSend"
 	instanceName      = "tester"
+
+	// API v2: тестер представляется MM вызовом Connect; потребитель и instance должны быть в конфигурации MM
+	connectMethod  = "Connect"
+	consumerNameV2 = "consumer_1"
+	instanceNameV2 = "instance_1"
 )
 
 // NewEstablisher возвращает стандартную логику подключения: подключиться по адресу из Connect,
@@ -78,7 +83,12 @@ func Dial(ctx context.Context, address string, port int) (*grpc.ClientConn, erro
 func Authenticate(ctx context.Context, conn *grpc.ClientConn, methods map[string]protoloader.MethodInfo, sessionID string) error {
 	info, ok := methods[credentialsMethod]
 	if !ok {
-		return fmt.Errorf("метод %s не найден в загруженных proto-файлах (нужен mm_server_api.proto)", credentialsMethod)
+		if v2Info, isV2 := methods[connectMethod]; isV2 {
+			return connectV2(ctx, conn, v2Info)
+		}
+
+		return fmt.Errorf("метод %s (API v1) или %s (API v2) не найден в загруженных proto-файлах", credentialsMethod,
+			connectMethod)
 	}
 
 	fullMethod := fmt.Sprintf("/%s/%s", info.Service, info.Method)
@@ -108,6 +118,44 @@ func Authenticate(ctx context.Context, conn *grpc.ClientConn, methods map[string
 
 	respJSON, _ := respMsg.MarshalJSONPB(&jsonpb.Marshaler{OrigName: true})
 	log.Printf("CredentialsSend ответ: %s", string(respJSON))
+
+	return nil
+}
+
+// connectV2 представляет тестер MM по API v2: Connect{consumer_name, instance, discard_objects}.
+// Сессия v2 привязана к соединению gRPC, SESSION_ID в запросах v2 не используется.
+func connectV2(ctx context.Context, conn *grpc.ClientConn, info protoloader.MethodInfo) error {
+	fullMethod := fmt.Sprintf("/%s/%s", info.Service, info.Method)
+	log.Printf("Отправка Connect (API v2): %s", fullMethod)
+
+	reqMsg := dynamic.NewMessage(info.Request)
+
+	if err := reqMsg.TrySetFieldByName("consumer_name", consumerNameV2); err != nil {
+		return fmt.Errorf("поле consumer_name в %s: %w", connectMethod, err)
+	}
+
+	if err := reqMsg.TrySetFieldByName("instance", instanceNameV2); err != nil {
+		return fmt.Errorf("поле instance в %s: %w", connectMethod, err)
+	}
+
+	// Холодный старт: объекты прошлых прогонов этого instance уничтожаются
+	if reqMsg.GetMessageDescriptor().FindFieldByName("discard_objects") != nil {
+		if err := reqMsg.TrySetFieldByName("discard_objects", true); err != nil {
+			return fmt.Errorf("поле discard_objects в %s: %w", connectMethod, err)
+		}
+	}
+
+	respMsg := dynamic.NewMessage(info.Response)
+
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	if err := conn.Invoke(callCtx, fullMethod, reqMsg, respMsg); err != nil {
+		return fmt.Errorf("вызов %s: %w", connectMethod, err)
+	}
+
+	respJSON, _ := respMsg.MarshalJSONPB(&jsonpb.Marshaler{OrigName: true})
+	log.Printf("Connect ответ: %s", string(respJSON))
 
 	return nil
 }

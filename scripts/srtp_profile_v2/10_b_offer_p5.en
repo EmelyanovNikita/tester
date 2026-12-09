@@ -1,0 +1,37 @@
+# API v2 (ChannelCreate): offer MM плеча B, профиль 5 (mandatory/dtls) → UDP/TLS/RTP/SAVP + a=fingerprint + a=setup:actpass
+# Запуск: ./tester -p config/config_v2.json -s scripts/srtp_profile_v2/10_b_offer_p5.en
+# MM — конфиг support/mm/configs/tester_v2 (потребитель consumer_1/instance_1, API version 2; профили 1-5 как в tester).
+# В API v2 MM реализует только ChannelCreate/ContextCreate: ChannelMediaUpdate/ChannelDestroy — заглушки, поэтому
+#   ответ на offer MM (плечо B) передать нельзя, каналы не уничтожаются (Connect с discard_objects чистит их при
+#   следующем прогоне).
+
+profile = "5"
+
+resp = ContextCreate()
+context_id = resp.context_id
+
+# Плечо B: ChannelCreate без remote_offer — MM формирует offer по медиапрофилю
+resp = ChannelCreate(profile, "", "", context_id, "")
+offer_2 = resp.sdp
+log("offer MM плеча B:", offer_2)
+
+# Разбор offer MM (ответ тестера в MM не передаётся: в API v2 нет ChannelMediaUpdate)
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96, offer = offer_2)
+log("профиль offer MM", rtp_b.offer_proto, "крипто вне a=acap", rtp_b.offer_crypto, "a=pcfg", rtp_b.offer_pcfg, "a=tcap", rtp_b.offer_tcap, "a=acap", rtp_b.offer_acap)
+
+if rtp_b.offer_proto != "UDP/TLS/RTP/SAVP" {
+    fail("профиль m-строки offer MM: ожидалось UDP/TLS/RTP/SAVP, получено", rtp_b.offer_proto)
+}
+if rtp_b.offer_crypto != 2 {
+    fail("a=crypto/a=fingerprint/a=setup вне a=acap: ожидалось 2, получено", rtp_b.offer_crypto)
+}
+if rtp_b.offer_pcfg != 0 {
+    fail("a=pcfg: ожидалось 0, получено", rtp_b.offer_pcfg)
+}
+if rtp_b.offer_tcap != 0 {
+    fail("a=tcap: ожидалось 0, получено", rtp_b.offer_tcap)
+}
+if rtp_b.offer_acap != 0 {
+    fail("a=acap: ожидалось 0, получено", rtp_b.offer_acap)
+}
+log("ОК 10_b_offer_p5.en")

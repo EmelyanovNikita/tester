@@ -1,0 +1,27 @@
+# Плечо A, offer RFC 5939 (RTP/AVP + a=tcap/a=acap/a=pcfg, SRTP dtls) с a=creq: mandatory DTLS: media-level a=creq:foo — основная RTP/AVP не годится, отказ RC_INVALID_SDP.
+# Медиапрофиль MM: media_profile_id = 5 (srtp mandatory, dtls), 6-й аргумент ChannelAdd на обоих плечах.
+# Проверяется sdp_answer MM (sdp_info): профиль m-строки, a=acfg, a=csup (сессии и аудио), отсутствие a=creq.
+#
+# Запуск: ./tester -p config/config.json --continue-on-error -s scripts/srtp_creq/10_a_creq_media_foo_p5_refused.en
+# Код возврата 1 и «команд с ошибками: 1» — ожидаемый отказ MM; успех — строка «ОК ...» и нет строк fail.
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+hold_seconds = 4
+profile = 5
+
+# 1. Плечо A: offer RFC 5939 с a=creq
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "dtls", capneg = true, creq = "foo")
+log("offer тестера плеча A:", rtp_a.sdp)
+resp_a = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+log("ChannelAdd плеча A:", resp_a.reply_code)
+
+if resp_a.reply_code == RC_SUCCESS {
+    resp = ChannelDestroy(SESSION_ID, resp_a.channel_id)
+}
+
+if resp_a.reply_code != RC_INVALID_SDP {
+    fail("ChannelAdd плеча A: ожидался RC_INVALID_SDP, получен", resp_a.reply_code)
+} else {
+    log("ОК 10_a_creq_media_foo_p5_refused.en")
+}

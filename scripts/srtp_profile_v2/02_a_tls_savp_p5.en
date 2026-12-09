@@ -1,0 +1,63 @@
+# API v2 (ChannelCreate): плечо A UDP/TLS/RTP/SAVP, профиль 5 (mandatory/dtls) → DTLS-SRTP в обе стороны
+# Запуск: ./tester -p config/config_v2.json -s scripts/srtp_profile_v2/02_a_tls_savp_p5.en
+# MM — конфиг support/mm/configs/tester_v2 (потребитель consumer_1/instance_1, API version 2; профили 1-5 как в tester).
+# В API v2 MM реализует только ChannelCreate/ContextCreate: ChannelMediaUpdate/ChannelDestroy — заглушки, поэтому
+#   ответ на offer MM (плечо B) передать нельзя, каналы не уничтожаются (Connect с discard_objects чистит их при
+#   следующем прогоне).
+
+hold_seconds = 5
+profile = "5"
+
+resp = ContextCreate()
+context_id = resp.context_id
+
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "dtls", transport = "UDP/TLS/RTP/SAVP")
+resp = ChannelCreate(profile, "", "", context_id, rtp_a.sdp)
+answer_1 = resp.sdp
+log("ответ MM канала 1:", answer_1)
+
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96, srtp = "dtls", transport = "UDP/TLS/RTP/SAVP")
+resp = ChannelCreate(profile, "", "", context_id, rtp_b.sdp)
+answer_2 = resp.sdp
+log("ответ MM канала 2:", answer_2)
+
+rtp_start(rtp_a, answer_1, tone = 440)
+rtp_start(rtp_b, answer_2, tone = 1000)
+
+sleep(hold_seconds)
+
+st_a = rtp_stop(rtp_a)
+st_b = rtp_stop(rtp_b)
+log("1: кодек", st_a.codec, "SRTP", st_a.srtp, "ключи", st_a.srtp_keying, "роль DTLS", st_a.dtls_role, "ошибка DTLS", st_a.dtls_error, "отправлено", st_a.sent_packets, "принято", st_a.received_packets, "расшифровано", st_a.srtp_received_packets, "не расшифровано", st_a.srtp_failed_packets, "потеряно", st_a.lost_packets)
+log("2: кодек", st_b.codec, "SRTP", st_b.srtp, "ключи", st_b.srtp_keying, "роль DTLS", st_b.dtls_role, "ошибка DTLS", st_b.dtls_error, "отправлено", st_b.sent_packets, "принято", st_b.received_packets, "расшифровано", st_b.srtp_received_packets, "не расшифровано", st_b.srtp_failed_packets, "потеряно", st_b.lost_packets)
+if st_a.srtp_keying != "dtls" {
+    fail("1: ключи не dtls:", st_a.srtp_keying)
+}
+if st_a.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("1: поток не SRTP:", st_a.srtp, st_a.dtls_error)
+}
+if st_a.srtp_received_packets < 20 {
+    fail("1: мало расшифровано от MM:", st_a.srtp_received_packets)
+}
+if st_a.srtp_failed_packets > 0 {
+    fail("1: не расшифровались пакеты:", st_a.srtp_failed_packets)
+}
+if st_a.lost_packets > 5 {
+    fail("1: потеряно пакетов:", st_a.lost_packets)
+}
+if st_b.srtp_keying != "dtls" {
+    fail("2: ключи не dtls:", st_b.srtp_keying)
+}
+if st_b.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("2: поток не SRTP:", st_b.srtp, st_b.dtls_error)
+}
+if st_b.srtp_received_packets < 20 {
+    fail("2: мало расшифровано от MM:", st_b.srtp_received_packets)
+}
+if st_b.srtp_failed_packets > 0 {
+    fail("2: не расшифровались пакеты:", st_b.srtp_failed_packets)
+}
+if st_b.lost_packets > 5 {
+    fail("2: потеряно пакетов:", st_b.lost_packets)
+}
+log("ОК 02_a_tls_savp_p5.en")

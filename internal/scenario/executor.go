@@ -209,6 +209,11 @@ func (executor *Executor) runCommand(label string, cmd Command) error {
 			return fmt.Errorf("аргумент %s: %w", arg.Name, err)
 		}
 
+		// Пустая строка для optional-поля proto3 — поле не задано (API v2: «не задан» и «пустой» различаются)
+		if resolved == "" && fieldDesc.IsProto3Optional() {
+			continue
+		}
+
 		// Из полученной строки необходимо получить конечное значение для заполнения запроса
 		value, err := convertStringToType(resolved, fieldDesc, executor.enums, executor.sessionID)
 		if err != nil {
@@ -264,7 +269,7 @@ func (executor *Executor) runCommand(label string, cmd Command) error {
 func checkReplyCode(resp *dynamic.Message) error {
 	fd := resp.GetMessageDescriptor().FindFieldByName("reply_code")
 	if fd == nil || fd.GetType() != descriptorpb.FieldDescriptorProto_TYPE_ENUM {
-		return nil
+		return checkStatusCode(resp)
 	}
 
 	val, err := resp.TryGetField(fd)
@@ -287,6 +292,51 @@ func checkReplyCode(resp *dynamic.Message) error {
 	}
 
 	return fmt.Errorf("MM вернул reply_code=%s", name)
+}
+
+// checkStatusCode (API v2) возвращает ошибку, если в ответе есть status.code и он не равен REPLY_CODE_SUCCESS (1)
+func checkStatusCode(resp *dynamic.Message) error {
+	statusFd := resp.GetMessageDescriptor().FindFieldByName("status")
+	if statusFd == nil || statusFd.GetType() != descriptorpb.FieldDescriptorProto_TYPE_MESSAGE {
+		return nil
+	}
+
+	val, err := resp.TryGetField(statusFd)
+	if err != nil {
+		return fmt.Errorf("чтение status: %w", err)
+	}
+
+	status, ok := val.(*dynamic.Message)
+	if !ok || status == nil {
+		return nil
+	}
+
+	codeFd := status.GetMessageDescriptor().FindFieldByName("code")
+	if codeFd == nil || codeFd.GetType() != descriptorpb.FieldDescriptorProto_TYPE_ENUM {
+		return nil
+	}
+
+	codeVal, err := status.TryGetField(codeFd)
+	if err != nil {
+		return fmt.Errorf("чтение status.code: %w", err)
+	}
+
+	code, ok := codeVal.(int32)
+	if !ok {
+		return fmt.Errorf("status.code имеет неожиданный тип %T", codeVal)
+	}
+
+	const replyCodeSuccessV2 = 1
+	if code == replyCodeSuccessV2 {
+		return nil
+	}
+
+	name := fmt.Sprintf("%d", code)
+	if ev := codeFd.GetEnumType().FindValueByNumber(code); ev != nil {
+		name = ev.GetName()
+	}
+
+	return fmt.Errorf("MM вернул status.code=%s", name)
 }
 
 // ===== ФУНКЦИИ ПРЕОБРАЗОВАНИЯ =====

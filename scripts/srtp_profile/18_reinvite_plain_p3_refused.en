@@ -1,0 +1,105 @@
+# re-INVITE плеча A без шифрования при mandatory — отказ, шифрованный звонок продолжается.
+#   Оба плеча — тестер-offerer с SDES (как call_srtp.en). Через hold_before с начала разговора SSW шлёт re-INVITE
+#   плеча A: ChannelResource ACT_MODIFY с sdp_offer = rtp_a.sdp_plain (тот же порт и кодеки, RTP/AVP, без a=crypto,
+#   версия o= 1). MM должен вернуть RC_INVALID_SDP и не трогать порт: SRTP идёт дальше с прежними ключами.
+#   Проверяется: код отказа; после re-INVITE A продолжает расшифровывать (счётчик растёт), всего за
+#   hold_before + hold_after = 6 с у каждого плеча >= min_rx (250 из ~300) расшифрованных, 0 сбоев, <= 5 потерь.
+#   Если бы MM принял re-INVITE, MSR перевёл бы порт A в открытый RTP — у A появились бы сбои расшифровки.
+# Медиапрофиль MM: media_profile_id = 3 (srtp mandatory, srtp_offer_keying sdes), задаётся 6-м аргументом ChannelAdd
+#   на обоих плечах (и при обновлении каналов).
+# Ожидается: ChannelResource (re-INVITE) — RC_INVALID_SDP, медиа обоих плеч остаётся SRTP без сбоев.
+#
+# Запуск ТОЛЬКО с --continue-on-error (иначе сценарий остановится на ожидаемой ошибке):
+#   ./tester -p config/config.json --continue-on-error -s scripts/srtp_profile/18_reinvite_plain_p3_refused.en
+# Код возврата тестера будет 1, в итоге «команд с ошибками: 1» — это ожидаемый отказ MM.
+# Успех — строка «ОК ...» в выводе и нет строк fail; иная ошибка или второй сбой — провал.
+#
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# В config.json тестера — "rtp": {"ip": "<адрес тестера, доступный для MM>"}.
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+hold_before = 2
+hold_after = 4
+min_rx = 250
+profile = 3
+
+# 1. Плечо A: offerer с SRTP (SDES)
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes", transport = "RTP/SAVP")
+resp = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+
+channel_id_1 = resp.channel_id
+context_id = resp.context_id
+answer_1 = resp.sdp_answer
+
+# 2. Плечо B: тоже offerer с SRTP (SDES)
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96, srtp = "sdes", transport = "RTP/SAVP")
+resp = ChannelAdd(SESSION_ID, context_id, 0, true, rtp_b.sdp, profile, "")
+
+channel_id_2 = resp.channel_id
+answer_2 = resp.sdp_answer
+
+# 3. Обновляем оба канала
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_2, false, "", profile, "")
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_1, false, "", profile, "")
+
+# 4. Разговор
+rtp_start(rtp_a, answer_1, tone = 440)
+rtp_start(rtp_b, answer_2, tone = 1000)
+
+sleep(hold_before)
+st_mid = rtp_stats(rtp_a)
+
+# 5. re-INVITE плеча A без шифрования
+port_info = {"action": "ACT_MODIFY", "sdp_answer": "", "sdp_offer": ""}
+port_info.sdp_offer = rtp_a.sdp_plain
+log("re-INVITE плеча A:", rtp_a.sdp_plain)
+resp_re = ChannelResource(SESSION_ID, channel_id_1, port_info, "")
+log("ChannelResource (re-INVITE) плеча A:", resp_re.reply_code)
+
+sleep(hold_after)
+
+# 6. Итоги
+st_a = rtp_stop(rtp_a)
+st_b = rtp_stop(rtp_b)
+log("A до re-INVITE: расшифровано", st_mid.srtp_received_packets)
+log("A: SRTP", st_a.srtp, "отправлено", st_a.sent_packets, "принято", st_a.received_packets, "расшифровано", st_a.srtp_received_packets, "не расшифровано", st_a.srtp_failed_packets, "потеряно", st_a.lost_packets)
+log("B: SRTP", st_b.srtp, "отправлено", st_b.sent_packets, "принято", st_b.received_packets, "расшифровано", st_b.srtp_received_packets, "не расшифровано", st_b.srtp_failed_packets, "потеряно", st_b.lost_packets)
+
+# 7. Завершаем звонок
+resp = ChannelDestroy(SESSION_ID, channel_id_2)
+resp = ChannelDestroy(SESSION_ID, channel_id_1)
+
+# 8. Проверки
+if st_a.srtp_received_packets <= st_mid.srtp_received_packets {
+    fail("A: после re-INVITE расшифрованных пакетов не прибавилось:", st_mid.srtp_received_packets, st_a.srtp_received_packets)
+}
+
+if st_a.srtp_received_packets < min_rx {
+    fail("A: мало расшифровано за весь звонок (медиа прервалось?):", st_a.srtp_received_packets)
+}
+
+if st_b.srtp_received_packets < min_rx {
+    fail("B: мало расшифровано за весь звонок (медиа прервалось?):", st_b.srtp_received_packets)
+}
+
+if st_a.srtp_failed_packets > 0 {
+    fail("A: не расшифровались пакеты (MSR перешёл на открытый RTP?):", st_a.srtp_failed_packets)
+}
+
+if st_b.srtp_failed_packets > 0 {
+    fail("B: не расшифровались пакеты:", st_b.srtp_failed_packets)
+}
+
+if st_a.lost_packets > 5 {
+    fail("A: потеряно пакетов:", st_a.lost_packets)
+}
+
+if st_b.lost_packets > 5 {
+    fail("B: потеряно пакетов:", st_b.lost_packets)
+}
+
+if resp_re.reply_code != RC_INVALID_SDP {
+    fail("re-INVITE плеча A: ожидался RC_INVALID_SDP, получен", resp_re.reply_code)
+} else {
+    log("ОК отказ re-INVITE без шифрования при mandatory, SRTP продолжается")
+}

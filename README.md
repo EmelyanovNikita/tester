@@ -29,6 +29,8 @@
   - [RTP-команды](#rtp-команды)
   - [Видео и запрос опорного кадра (PLI)](#видео-и-запрос-опорного-кадра-pli)
   - [Готовые примеры](#готовые-примеры)
+  - [Сценарии SRTP по медиапрофилю](#сценарии-srtp-по-медиапрофилю)
+  - [Сценарии SRTP по медиапрофилю: API v2](#сценарии-srtp-по-медиапрофилю-api-v2)
   - [Ограничения языка](#ограничения-языка)
 - [Разработка](#разработка)
 
@@ -495,7 +497,7 @@ log("принято:", st.received_packets, "потеряно:", st.lost_packets
 
 | Команда | Что делает |
 |---|---|
-| `r = rtp_open(...)` | занимает UDP-порт, в `r`: `id`, `ip`, `port`, `sdp` (offer) |
+| `r = rtp_open(...)` | занимает UDP-порт, в `r`: `id`, `ip`, `port`, `sdp` (свой offer или, с `offer = ...`, answer), `sdp_plain` (тот же порт и кодеки без `a=crypto`/`a=fingerprint`/`a=setup`, `RTP/AVP`, версия `o=` 1 — для re-INVITE без шифрования); с `offer = ...` ещё поля для проверки offer: `offer_proto` (профиль m-строки аудио offer), `offer_crypto` (число `a=crypto` + `a=fingerprint` + `a=setup` в аудио-секции offer вне `a=acap`), `offer_pcfg`, `offer_tcap`, `offer_acap` (число `a=pcfg`, профилей `a=tcap`, `a=acap` RFC 5939) и `acfg` (`a=acfg` своего ответа, несколько — через `; `, пусто — нет) |
 | `rtp_start(r, sdp_ответа, ...)` | берёт из ответа MM адрес, порт, кодек и `ptime`, запускает отправку и приём |
 | `rtp_dtmf(r, "123#", ...)` | шлёт цифры в том же потоке, возвращается, когда переданы |
 | `st = rtp_stats(r)` | текущие счётчики (поля — в разделе [Счётчики RTP](#счётчики-rtp)) |
@@ -510,8 +512,13 @@ log("принято:", st.received_packets, "потеряно:", st.lost_packets
 | `codecs` | `"PCMA"`, `"PCMA,PCMU"`, `"G722"`, `"L16/16000"`, `"PCMA,telephone-event"`; порядок = предпочтение; по умолчанию `PCMU,PCMA` |
 | `dtmf_pt` | payload type telephone-event, 96–127 (по умолчанию 101) |
 | `ptime` | мс (по умолчанию 20) |
-| `srtp` | `"sdes"` — SRTP (SDES, `AES_CM_128_HMAC_SHA1_80`): в offer добавляется `a=crypto:1 ... inline:<свой ключ>`, в `rtp_start` ключ приёма берётся из `a=crypto` SDP удалённой стороны (по suite, не по тегу); нет его — ошибка. Без `srtp` поток открытый, даже если удалённая сторона прислала `a=crypto`. Пример — `scripts/many_steps/call_srtp.en`. `"dtls"` — DTLS-SRTP (RFC 5763/5764, тот же профиль): в offer `a=fingerprint:sha-256 <хэш своего сертификата>` и `a=setup`, без `a=crypto`; после `rtp_start` идёт DTLS-хэндшейк по тому же UDP-порту (DTLS и RTP различаются по первому байту, RFC 7983), ключи SRTP выводятся из него, RTP отправляется только после хэндшейка (таймаут 5 с). Сертификат пира сверяется с `a=fingerprint` удалённой стороны; нет `a=fingerprint` — ошибка `rtp_start`. Пример — `scripts/many_steps/call_dtls.en` |
-| `dtls_setup` | только с `srtp = "dtls"`: свой `a=setup` — `actpass` (по умолчанию; в ответ на `passive` тестер — DTLS-клиент, на `active` или без `a=setup` — сервер), `active` (клиент), `passive` (сервер). Пример — `scripts/many_steps/call_dtls_passive.en` |
+| `srtp` | `"sdes"` — SRTP (SDES, `AES_CM_128_HMAC_SHA1_80`): в offer добавляется `a=crypto:1 ... inline:<свой ключ>`, в `rtp_start` ключ приёма берётся из `a=crypto` SDP удалённой стороны (по suite, не по тегу). Если в ответе `a=crypto` нет: при своём offer `RTP/AVP` (best-effort SRTP) поток идёт открытым (в логе `rtp_start` — «best-effort SRTP, открытый RTP», `srtp` в итогах пусто; так MM отвечает при `srtp disabled`), при `transport = "RTP/SAVP"` и при ответе на чужой offer — ошибка. Без `srtp` поток открытый, даже если удалённая сторона прислала `a=crypto`. Пример — `scripts/many_steps/call_srtp.en`. `"dtls"` — DTLS-SRTP (RFC 5763/5764, тот же профиль): в offer `a=fingerprint:sha-256 <хэш своего сертификата>` и `a=setup`, без `a=crypto`; после `rtp_start` идёт DTLS-хэндшейк по тому же UDP-порту (DTLS и RTP различаются по первому байту, RFC 7983), ключи SRTP выводятся из него, RTP отправляется только после хэндшейка (таймаут 5 с). Сертификат пира сверяется с `a=fingerprint` удалённой стороны; нет `a=fingerprint` — при своём offer `RTP/AVP` откат на открытый RTP (как у SDES), иначе ошибка `rtp_start`. Пример — `scripts/many_steps/call_dtls.en` |
+| `dtls_setup` | только с `srtp = "dtls"`: свой `a=setup` — `actpass` (по умолчанию в своём offer; в ответ на `passive` тестер — DTLS-клиент, на `active` или без `a=setup` — сервер), `active` (клиент; по умолчанию в ответе на offer, RFC 5763 §5), `passive` (сервер). `actpass` в ответе на offer — заведомо неверный ответ для негативных проверок MM. Примеры — `scripts/many_steps/call_dtls_passive.en`, `scripts/srtp_profile/06_b_dtls_passive_p4.en` |
+| `offer` | SDP-offer удалённой стороны (`offer = offer_2` — `sdp_offer` MM для плеча B): `r.sdp` становится ответом на него. Профиль m-строки ответа повторяет профиль offer (`RTP/AVP`, `RTP/SAVP`, `UDP/TLS/RTP/SAVP`; RFC 3264 §6), если не задан `transport`. С `srtp = "sdes"` — одна `a=crypto` с тегом и suite строки `AES_CM_128_HMAC_SHA1_80` из offer и своим ключом (нет такой строки — ошибка); с `srtp = "dtls"` — свой `a=fingerprint` и `a=setup` (`active` по умолчанию; в offer нет `a=fingerprint` — ошибка), без `a=crypto`; без `srtp` — ответ без крипто-атрибутов (на `RTP/AVP` + `a=crypto` это переход на открытый RTP, на `RTP/SAVP` и `UDP/TLS/RTP/SAVP` — заведомо неверный ответ). **Offer по RFC 5939** (`RTP/AVP` + `a=tcap`/`a=acap`/`a=pcfg`, так MM предлагает SRTP при `optional`): с `srtp` тестер выбирает потенциальную конфигурацию — первую `a=pcfg`, где `a=tcap` подходит режиму (`RTP/SAVP` для `sdes`, `UDP/TLS/RTP/SAVP` для `dtls`) и есть альтернатива `a=acap` (для `sdes` — ровно одна `crypto` с `AES_CM_128_HMAC_SHA1_80`, для `dtls` — `fingerprint` и `setup`); ответ — профиль из `a=tcap`, `a=acfg:<pcfg> t=<tcap> a=<acap>` (например `a=acfg:3 t=1 a=3` + `a=crypto:3 ...` со своим ключом, или `a=acfg:1 t=1 a=1,2` + `a=setup:active` + свой `a=fingerprint`); ключ / fingerprint удалённой стороны `rtp_start` берёт из выбранных `a=acap`. Без `srtp` — ответ `RTP/AVP` без `a=acfg` (основная конфигурация, открытый RTP). Ответ `RTP/AVP` без `a=acfg` с крипто (`transport = "RTP/AVP"`, `answer_mangle = "acfg_missing"`) тестер сам считает открытым: крипто в `RTP/AVP` удалённая сторона игнорирует. В `rtp_start` этому сеансу передаётся тот же offer. Примеры — `scripts/many_steps/call_srtp_callee.en`, `scripts/srtp_profile/` |
+| `transport` | профиль m-строки своего SDP: `"RTP/AVP"` (по умолчанию в своём offer), `"RTP/SAVP"`, `"UDP/TLS/RTP/SAVP"` (а также `RTP/AVPF`, `RTP/SAVPF`, `UDP/TLS/RTP/SAVPF`). Атрибуты от него не зависят: `transport = "RTP/SAVP"` без `srtp` даёт SAVP без `a=crypto` (для негативной проверки). С `offer` заменяет профиль из offer (проверка отказа MM при несовпадении профиля) |
+| `capneg` | `true` — свой offer по RFC 5939 (только при `srtp` и своём offer `RTP/AVP`): основная конфигурация `RTP/AVP` без крипто, SRTP — в `a=tcap:1 RTP/SAVP` (`sdes`) или `a=tcap:1 UDP/TLS/RTP/SAVP` (`dtls`), крипто — в `a=acap`, `a=pcfg:1 t=1 a=1` (`sdes`) или `a=1,2` (`dtls`: `fingerprint` и `setup`). Ответ MM `RTP/SAVP`/`UDP/TLS/RTP/SAVP` + `a=acfg` — поток SRTP, ответ `RTP/AVP` без крипто — открытый |
+| `creq`, `session_creq` | только с `capneg = true`: строка `a=creq:<значение>` (RFC 5939 §3.3.2) в аудио-секции или на уровне сессии своего offer, значение как есть (`"cap-v0"`, `"cap-v0,foo"`, `""` — для негативных проверок) |
+| `answer_mangle` | только с `offer`: намеренно испортить ответ для негативных проверок MM. `"crypto_wrong_tag"` (с `srtp = "sdes"`) — одна `a=crypto` с тегом, которого нет в offer (наибольший тег offer + 1); `"crypto_two"` (с `srtp = "sdes"`) — две `a=crypto` (вторая — с другим тегом из offer и другим ключом); `"no_fingerprint"` (с `srtp = "dtls"`) — без `a=fingerprint`, `a=setup` остаётся; `"no_setup"` (с `srtp = "dtls"`) — без `a=setup`; `"fingerprint_wrong"` (с `srtp = "dtls"`) — `a=fingerprint` не совпадает со своим сертификатом (первая цифра изменена; хэндшейк идёт настоящим сертификатом — проверка, что MSR отвергает пира). Для offer RFC 5939 (с `srtp`): `"acfg_wrong_cfg"` — `a=acfg` с номером `a=pcfg`, которого нет в offer (наибольший + 1); `"acfg_wrong_acap"` — последний номер `a=acap` в `a=acfg` заменён несуществующим (наибольший + 1); `"acfg_missing"` — ответ на выбранную конфигурацию без `a=acfg`; `"acfg_two"` — две строки `a=acfg`. `RTP/AVP` с валидным `a=acfg` — `transport = "RTP/AVP"` без порчи. Ответ с `a=setup:actpass` — `dtls_setup = "actpass"`, открытый ответ на SRTP-offer — `offer` без `srtp` |
 
 Вместо параметров можно передать готовый SDP: `rtp_open(sdp_offer)` — берутся адрес и порт из него.
 
@@ -685,6 +692,98 @@ cp -r editors/vscode/* ~/.vscode/extensions/nikita.tester-script-0.1.0/
 | `scripts/many_steps/call_video_pli_from_msr.en` | B шлёт видео без опорных кадров, проверяется, что MSR сам шлёт PLI |
 | `scripts/many_steps/load_test_loop.en` | 176 пар ChannelAdd/ChannelDestroy циклом |
 | `scripts/mm_check/*.txt` | проверка кодеков, ptime и DTMF на реальном MM |
+| `scripts/many_steps/call_srtp.en`, `call_dtls.en`, `call_dtls_passive.en`, `call_srtp_callee.en` | SRTP-звонки (SDES, DTLS-SRTP, ответ на SRTP-offer MM) |
+| `scripts/srtp_profile/*.en` | политика SRTP по медиапрофилю MM, см. [ниже](#сценарии-srtp-по-медиапрофилю) |
+
+### Сценарии SRTP по медиапрофилю
+
+Политика SRTP задаётся в медиапрофиле MM, выбранном 6-м аргументом `ChannelAdd` (`media_profile_id`); MSR политики не имеет. Сценарии `scripts/srtp_profile/` рассчитаны на тестовый конфиг MM с профилями (все на MSR_1):
+
+| id | `srtp` | `srtp_offer_keying` | offer MM плеча B (ChannelAdd без SDP) |
+|---|---|---|---|
+| 1 | `disabled` | — | `RTP/AVP` без крипто |
+| 2 | `optional` | `sdes` | RFC 5939: `RTP/AVP` + `a=tcap:1 RTP/SAVP` + `a=acap:1..4 crypto:1..4` + `a=pcfg:1 t=1 a=1` … `a=pcfg:4 t=1 a=4` (по одной конфигурации на ключ, без альтернатив), вне `a=acap` крипто нет |
+| 3 | `mandatory` | `sdes` | `RTP/SAVP` + `a=crypto:1..4` |
+| 4 | `optional` | `dtls` | RFC 5939: `RTP/AVP` + `a=tcap:1 UDP/TLS/RTP/SAVP` + `a=acap:1 setup:actpass` + `a=acap:2 fingerprint:...` + `a=pcfg:1 t=1 a=1,2` |
+| 5 | `mandatory` | `dtls` | `UDP/TLS/RTP/SAVP` + `a=fingerprint` + `a=setup:actpass` |
+
+Плечо A (offer тестера): `RTP/AVP` + `a=crypto` / `a=fingerprint` MM не считает SRTP (RFC 4568 §6) — при `disabled`/`optional` крипто игнорируется (ответ без крипто, медиа открытое), при `mandatory` отказ. Поэтому SRTP на плече A в сценариях — `transport = "RTP/SAVP"` / `"UDP/TLS/RTP/SAVP"`.
+
+В JSON медиапрофиля MM это поля `"srtp": "disabled" | "optional" | "mandatory"` и `"srtp_offer_keying": "sdes" | "dtls"`. Профиль передаётся на обоих плечах и при обновлении каналов (`ChannelAdd` с `channel_id`). В каждом файле в шапке написано, что проверяется, какой профиль и какой ожидается результат.
+
+Сценарии без `_refused` в имени — обычные: успех — код возврата 0 и строка `ОК ...`, любая проверка `fail` — провал. Сценарии `*_refused.en` проверяют отказ MM с `RC_INVALID_SDP`; язык сценариев продолжает выполнение после ошибки команды только с `--continue-on-error`, поэтому они запускаются **только** с этим флагом. Их успех — ровно одна ошибка команды (ожидаемый отказ, в итоге «команд с ошибками: 1», код возврата 1), строка `ОК ...` и нет строк `fail`; другой код ответа даёт `fail` (вторая ошибка).
+
+```
+./tester -p config/config.json -s scripts/srtp_profile/02_b_sdes_answer_p3.en
+./tester -p config/config.json --continue-on-error -s scripts/srtp_profile/04_b_plain_answer_p3_refused.en
+./tester -p config/config.json --continue-on-error -s scripts/srtp_profile     # все по очереди
+```
+
+При прогоне всей папки в итоге «с ошибками» окажутся 17 сценариев `*_refused` (у каждого в логе строка `ОК ...`) и `40_b_dtls_reinvite_plain_p4.en` (известная ошибка MM, см. его шапку).
+
+| Файл | Профиль | Что проверяется | Ожидается |
+|---|---|---|---|
+| `01_b_sdes_answer_p2.en` | 2 | плечо B: offer MM RFC 5939, ответ `RTP/SAVP` + `a=acfg:3 t=1 a=3` + `a=crypto:3` | форма offer (`offer_*`), оба плеча SRTP, ≥ 20 расшифровано, 0 сбоев, ≤ 5 потерь |
+| `02_b_sdes_answer_p3.en` | 3 | плечо B: SDES-ответ на offer `RTP/SAVP` | форма offer, оба плеча SRTP |
+| `03_b_plain_answer_p2_bypass.en` | 2 | плечо B: ответ `RTP/AVP` без `a=acfg` на offer RFC 5939 | B открытый на порту из offer MM (bypass), A SRTP; звук в `srtp_profile_{A,B}_1.wav` для `wavcheck.py` |
+| `04_b_plain_answer_p3_refused.en` | 3 | плечо B: открытый ответ на `RTP/SAVP` | `ChannelResource` → `RC_INVALID_SDP` |
+| `05_b_dtls_active_p4.en`, `06_b_dtls_passive_p4.en` | 4 | плечо B: offer RFC 5939, ответ `UDP/TLS/RTP/SAVP` + `a=acfg:1 t=1 a=1,2` + `a=setup:active` / `passive` | B DTLS-SRTP, тестер — client / server; A SDES |
+| `07_b_dtls_active_p5.en`, `08_b_dtls_passive_p5.en` | 5 | плечо B: DTLS-ответ `active` / `passive` на `UDP/TLS/RTP/SAVP` | B DTLS-SRTP, тестер — client / server; A SDES |
+| `09_b_dtls_actpass_p5_refused.en` | 5 | DTLS-ответ с `a=setup:actpass` | `RC_INVALID_SDP` |
+| `10_b_dtls_no_fingerprint_p5_refused.en` | 5 | DTLS-ответ без `a=fingerprint` | `RC_INVALID_SDP` |
+| `11_b_plain_answer_p4_bypass.en` | 4 | плечо B: ответ `RTP/AVP` без `a=acfg` на DTLS-offer RFC 5939 | bypass DTLS-порта без хэндшейка, B открытый, A SRTP; запись для `wavcheck.py` |
+| `12_b_sdes_wrong_tag_p3_refused.en` | 3 | SDES-ответ с тегом не из offer | `RC_INVALID_SDP` |
+| `13_b_sdes_two_crypto_p3_refused.en` | 3 | SDES-ответ с двумя `a=crypto` | `RC_INVALID_SDP` |
+| `14_a_avp_crypto_p1_plain.en` | 1 | плечо A: `RTP/AVP` + `a=crypto` | ответ MM без `a=crypto`, оба плеча открытые |
+| `15_a_savp_p1_refused.en` | 1 | плечо A: `RTP/SAVP` + `a=crypto` | `ChannelAdd` → `RC_INVALID_SDP` |
+| `16_a_tls_savp_p1_refused.en` | 1 | плечо A: `UDP/TLS/RTP/SAVP` + `a=fingerprint` | `ChannelAdd` → `RC_INVALID_SDP` |
+| `17_a_plain_p3_refused.en` | 3 | плечо A без крипто | `ChannelAdd` → `RC_INVALID_SDP` |
+| `18_reinvite_plain_p3_refused.en` | 3 | re-INVITE плеча A без крипто (`ChannelResource` `ACT_MODIFY` с `sdp_offer = rtp_a.sdp_plain`) | `RC_INVALID_SDP`, SRTP идёт дальше, 0 сбоев |
+| `19_a_avp_crypto_p2_plain.en` | 2 | оба плеча offer `RTP/AVP` + `a=crypto` | крипто игнорируется, оба плеча открытые |
+| `20_a_tls_savp_p2.en` | 2 | оба плеча DTLS `UDP/TLS/RTP/SAVP` | оба плеча DTLS-SRTP, тестер — client |
+| `21_a_savp_p3.en` | 3 | оба плеча SDES `RTP/SAVP` | оба плеча SRTP |
+| `22_a_tls_savp_p5.en` | 5 | оба плеча DTLS `UDP/TLS/RTP/SAVP` | оба плеча DTLS-SRTP, тестер — client |
+| `23_a_savp_p2.en` | 2 | оба плеча SDES `RTP/SAVP` | оба плеча SRTP |
+| `24_a_plain_p2.en`, `25_a_plain_p1.en` | 2, 1 | оба плеча без шифрования (`call_rtp`) | оба открытые |
+| `26_a_avp_crypto_p0_plain.en` | 0 | оба плеча `RTP/AVP` + `a=crypto`, профиль по умолчанию | оба открытые |
+| `27_a_avp_crypto_p3_refused.en` | 3 | плечо A: `RTP/AVP` + `a=crypto` | `ChannelAdd` → `RC_INVALID_SDP` |
+| `28_b_avp_crypto_p2_bypass.en` | 2 | плечо B: `RTP/AVP` + `a=crypto` без `a=acfg` | крипто игнорируется, bypass, B открытый |
+| `29_b_avp_fingerprint_p4_bypass.en` | 4 | плечо B: `RTP/AVP` + `a=fingerprint` без `a=acfg` | bypass DTLS-порта, B открытый |
+| `30_b_acfg_wrong_cfg_p2_refused.en` | 2 | `RTP/SAVP` + `a=acfg:5 t=1 a=3` (нет такой `a=pcfg`) | `RC_INVALID_SDP` |
+| `31_b_acfg_wrong_acap_p2_refused.en` | 2 | `RTP/SAVP` + `a=acfg:3 t=1 a=5` (нет такой `a=acap`) | `RC_INVALID_SDP` |
+| `32_b_savp_no_acfg_p2_refused.en` | 2 | `RTP/SAVP` + `a=crypto:3` без `a=acfg` | `RC_INVALID_SDP` |
+| `33_b_avp_acfg_p2_refused.en` | 2 | `RTP/AVP` с валидным `a=acfg` | `RC_INVALID_SDP` |
+| `34_b_two_acfg_p2_refused.en` | 2 | две строки `a=acfg` | `RC_INVALID_SDP` |
+| `35_b_dtls_actpass_p4_refused.en` | 4 | `UDP/TLS/RTP/SAVP` + `a=acfg` + `a=setup:actpass` | `RC_INVALID_SDP` |
+| `36_b_tls_savp_no_acfg_p4_refused.en` | 4 | `UDP/TLS/RTP/SAVP` + fingerprint без `a=acfg` | `RC_INVALID_SDP` |
+| `37_a_avp_fingerprint_p2_plain.en` | 2 | оба плеча `RTP/AVP` + `a=fingerprint` | fingerprint игнорируется, оба открытые |
+| `38_a_dtls_reinvite_plain_p4.en` | 4 | re-INVITE плеча A без крипто на работающем DTLS-порту | `RC_SUCCESS`, MSR пересоздаёт порт открытым (новый номер порта MSR), A открытый, B SRTP дальше |
+| `39_b_dtls_fingerprint_wrong_p5.en` | 5 | плечо B: `a=fingerprint` ответа не совпадает с сертификатом (`answer_mangle = "fingerprint_wrong"`) | `RC_SUCCESS`, у B 0 принято (MSR отверг пира, медиа нет) |
+| `40_b_dtls_reinvite_plain_p4.en` | 4 | re-INVITE плеча B (MM — offerer) без крипто на работающем DTLS-порту | ожидается как 38; сейчас MM отвечает `RC_INTERNAL_ERROR` (ошибка MM, см. шапку) |
+
+### Сценарии SRTP по медиапрофилю: API v2
+
+`scripts/srtp_profile_v2/` — те же правила политики SRTP через API v2 (`ContextCreate`, `ChannelCreate`).
+
+- Конфиг тестера: `config/config_v2.json` — proto v2 и `"mm_server": {"address", "port"}`: в API v2 MM сам не
+  подключается к потребителю, тестер подключается к `mm_server` и вызывает `Connect` (consumer_1/instance_1,
+  `discard_objects`). Без `mm_server` — подключение по схеме API v1.
+- Конфиг MM: потребитель с `"API version": 2` (`support/mm/configs/tester_v2`), профили 1–5 как для v1.
+- Ошибкой команды считается `status.code != REPLY_CODE_SUCCESS` (v2) так же, как `reply_code != RC_SUCCESS` (v1).
+- Пустая строка в аргументе optional-поля proto3 — поле не передаётся (`ChannelCreate(profile, "", "", ctx, sdp)`).
+- В MM API v2 `ChannelMediaUpdate`/`ChannelDestroy` — заглушки: ответ на offer MM не передаётся (проверяется форма
+  offer), каналы не уничтожаются (их убирает `Connect` с `discard_objects` при следующем прогоне).
+- Запуск: `./tester -p config/config_v2.json -s scripts/srtp_profile_v2/<файл>`; `*_refused` — с `--continue-on-error`.
+
+### Сценарии a=creq / a=csup (RFC 5939)
+
+`scripts/srtp_creq/` — плечо A с offer RFC 5939 (`rtp_open(..., capneg = true, creq = ..., session_creq = ...)`), профили те же, что в `scripts/srtp_profile/`. Ответ MM проверяется командой `info = sdp_info(answer)`: поля `proto`, `crypto`, `fingerprint`, `acfg`/`acfg_count`, `csup`/`csup_count`, `creq`/`creq_count` аудио и `session_csup`/`session_csup_count`, `session_creq`/`session_creq_count`.
+
+- `a=creq:cap-v0` (сессии или аудио) — потенциальная конфигурация выбирается как обычно, `a=csup` в ответе нет.
+- Неподдержанный тег (`foo`, `cap-v0,foo`, пустое значение) — только основная конфигурация (`RTP/AVP`, открытый RTP), в ответе `a=csup:cap-v0` на том же уровне; при `mandatory` — `RC_INVALID_SDP` (`*_refused`, запуск с `--continue-on-error`).
+- `a=creq` в ответе MM нет никогда; re-INVITE с тем же offer — снова ровно одна `a=csup`.
+
+Запуск: `./tester -p config/config.json -s scripts/srtp_creq/<файл>`.
 
 ### Ограничения языка
 

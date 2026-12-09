@@ -100,28 +100,3 @@ func NewSRTPFromCrypto(lines []sdp.CryptoLine, suite string) (*srtp.Context, sdp
 
 	return ctx, line, nil
 }
-
-// answerCryptoTag находит в SDP-offer удалённой стороны строку a=crypto с AES_CM_128_HMAC_SHA1_80
-// и возвращает её тег: по RFC 4568 ответ повторяет тег и suite выбранной строки offer, ключ — свой
-func answerCryptoTag(offer string) (int, error) {
-	desc, err := sdp.Parse(offer)
-	if err != nil {
-		return 0, fmt.Errorf("rtp: offer: %w", err)
-	}
-
-	audio, err := desc.Audio()
-	if err != nil {
-		return 0, fmt.Errorf("rtp: offer: %w", err)
-	}
-
-	line, ok := SelectCrypto(audio.Crypto, SRTPSuite)
-	if !ok {
-		if len(audio.Crypto) == 0 {
-			return 0, fmt.Errorf("rtp: в offer нет a=crypto, ответить с шифрованием нельзя")
-		}
-
-		return 0, fmt.Errorf("rtp: в offer нет a=crypto с %s", SRTPSuite)
-	}
-
-	return line.Tag, nil
-}

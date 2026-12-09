@@ -113,8 +113,11 @@ func TestOpenDTLSOffer(t *testing.T) {
 		t.Error("dtls_setup без srtp = dtls принят")
 	}
 
-	// без a=fingerprint у удалённой стороны rtp_start падает
-	err = s.Start(StartOptions{RemoteSDP: answerSDP(40000, "8", "a=rtpmap:8 PCMA/8000"), ToneHz: -1})
+	// без a=fingerprint у удалённой стороны rtp_start падает, если свой offer UDP/TLS/RTP/SAVP
+	// (при RTP/AVP — откат на открытый RTP, см. TestBestEffortFallback)
+	tls := openSession(t, f, OpenOptions{Codecs: []Codec{PCMA}, SRTP: SRTPModeDTLS, Transport: sdp.TransportTLSSAVP})
+
+	err = tls.Start(StartOptions{RemoteSDP: answerSDP(40000, "8", "a=rtpmap:8 PCMA/8000"), ToneHz: -1})
 	if err == nil || !strings.Contains(err.Error(), "нет a=fingerprint") {
 		t.Errorf("ожидалась ошибка про a=fingerprint, получили %v", err)
 	}

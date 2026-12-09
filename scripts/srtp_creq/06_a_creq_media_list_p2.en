@@ -1,0 +1,107 @@
+# Плечо A, offer RFC 5939 (RTP/AVP + a=tcap/a=acap/a=pcfg, SRTP sdes) с a=creq: media-level a=creq:cap-v0,foo — foo не поддержан: основная конфигурация, в аудио ответа a=csup:cap-v0.
+# Медиапрофиль MM: media_profile_id = 2 (srtp optional, sdes), 6-й аргумент ChannelAdd на обоих плечах.
+# Проверяется sdp_answer MM (sdp_info): профиль m-строки, a=acfg, a=csup (сессии и аудио), отсутствие a=creq.
+#
+# Запуск: ./tester -p config/config.json -s scripts/srtp_creq/06_a_creq_media_list_p2.en
+# Успех — код возврата 0 и строка «ОК ...»; любая проверка fail — провал.
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+hold_seconds = 4
+profile = 2
+
+# 1. Плечо A: offer RFC 5939 с a=creq
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes", capneg = true, creq = "cap-v0,foo")
+log("offer тестера плеча A:", rtp_a.sdp)
+resp = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+
+channel_id_1 = resp.channel_id
+context_id = resp.context_id
+answer_1 = resp.sdp_answer
+log("ответ MM плеча A:", answer_1)
+
+# 2. Плечо B
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96)
+resp = ChannelAdd(SESSION_ID, context_id, 0, true, rtp_b.sdp, profile, "")
+
+channel_id_2 = resp.channel_id
+answer_2 = resp.sdp_answer
+
+# 3. Обновляем оба канала
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_2, false, "", profile, "")
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_1, false, "", profile, "")
+
+# 4. Разговор
+rtp_start(rtp_a, answer_1, tone = 440)
+rtp_start(rtp_b, answer_2, tone = 1000)
+
+sleep(hold_seconds)
+
+# 6. Итоги
+st_a = rtp_stop(rtp_a)
+st_b = rtp_stop(rtp_b)
+log("A:", "кодек", st_a.codec, "SRTP", st_a.srtp, "ключи", st_a.srtp_keying, "роль DTLS", st_a.dtls_role, "ошибка DTLS", st_a.dtls_error, "отправлено", st_a.sent_packets, "принято", st_a.received_packets, "расшифровано", st_a.srtp_received_packets, "не расшифровано", st_a.srtp_failed_packets, "потеряно", st_a.lost_packets)
+log("B:", "кодек", st_b.codec, "SRTP", st_b.srtp, "ключи", st_b.srtp_keying, "роль DTLS", st_b.dtls_role, "ошибка DTLS", st_b.dtls_error, "отправлено", st_b.sent_packets, "принято", st_b.received_packets, "расшифровано", st_b.srtp_received_packets, "не расшифровано", st_b.srtp_failed_packets, "потеряно", st_b.lost_packets)
+
+# 7. Завершаем звонок
+resp = ChannelDestroy(SESSION_ID, channel_id_2)
+resp = ChannelDestroy(SESSION_ID, channel_id_1)
+
+# 8. Проверки ответа MM
+info_a = sdp_info(answer_1)
+log("A: m-строка", info_a.proto, "a=acfg", info_a.acfg, "a=csup аудио", info_a.csup, "a=csup сессии", info_a.session_csup, "a=creq", info_a.creq, info_a.session_creq)
+
+if info_a.proto != "RTP/AVP" {
+    fail("A: m-строка ответа не RTP/AVP:", info_a.proto)
+}
+
+if info_a.acfg_count != 0 {
+    fail("A: в ответе a=acfg при основной конфигурации:", info_a.acfg)
+}
+
+if info_a.crypto != 0 {
+    fail("A: в ответе a=crypto при открытом RTP:", info_a.crypto)
+}
+
+if info_a.fingerprint != 0 {
+    fail("A: в ответе a=fingerprint при открытом RTP")
+}
+
+if info_a.csup_count != 1 {
+    fail("A: ожидалось a=csup в аудио ответа: 1, получено", info_a.csup_count)
+}
+
+if info_a.session_csup_count != 0 {
+    fail("A: ожидалось a=csup сессии: 0, получено", info_a.session_csup_count)
+}
+
+if info_a.csup != "cap-v0" {
+    fail("A: a=csup аудио не cap-v0:", info_a.csup)
+}
+
+if info_a.creq_count != 0 {
+    fail("A: a=creq в аудио ответа (RFC 5939 §3.6.2 MUST NOT)")
+}
+
+if info_a.session_creq_count != 0 {
+    fail("A: a=creq сессии в ответе (RFC 5939 §3.6.2 MUST NOT)")
+}
+
+# 9. Проверки медиа
+if st_a.srtp != "" {
+    fail("A: поток не открытый:", st_a.srtp)
+}
+
+if st_a.received_packets < 20 {
+    fail("A: мало принято от MM:", st_a.received_packets)
+}
+
+if st_a.lost_packets > 5 {
+    fail("A: потеряно пакетов:", st_a.lost_packets)
+}
+
+if st_b.received_packets < 20 {
+    fail("B: мало принято от MM:", st_b.received_packets)
+}
+
+log("ОК 06_a_creq_media_list_p2.en")

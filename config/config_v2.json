@@ -1,0 +1,19 @@
+{
+	"proto_root": "/home/nikita/Data/work/eltex/mm/ecss-media-manager/libs/ecss-media-manager-api-proto",
+	"proto_files": [
+		"mm/v2/objects.proto",
+		"mm/v2/events.proto",
+		"mm/v2/server_api.proto"
+	],
+	"local_server": {
+		"address": "0.0.0.0",
+		"port": 7000
+	},
+	"rtp": {
+		"ip": "127.0.0.1"
+	},
+	"mm_server": {
+		"address": "127.0.0.1",
+		"port": 7001
+	}
+}

@@ -1,0 +1,34 @@
+# Плечо A: offer UDP/TLS/RTP/SAVP + a=fingerprint при srtp disabled — отказ.
+#   Тестер предлагает DTLS-SRTP (a=fingerprint, a=setup:actpass) с transport = "UDP/TLS/RTP/SAVP".
+# Медиапрофиль MM: media_profile_id = 1 (srtp disabled), задаётся 6-м аргументом ChannelAdd
+#   на обоих плечах (и при обновлении каналов).
+# Ожидается: ChannelAdd плеча A — RC_INVALID_SDP (create-port в MSR не уходит).
+#
+# Запуск ТОЛЬКО с --continue-on-error (иначе сценарий остановится на ожидаемой ошибке):
+#   ./tester -p config/config.json --continue-on-error -s scripts/srtp_profile/16_a_tls_savp_p1_refused.en
+# Код возврата тестера будет 1, в итоге «команд с ошибками: 1» — это ожидаемый отказ MM.
+# Успех — строка «ОК ...» в выводе и нет строк fail; иная ошибка или второй сбой — провал.
+#
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# В config.json тестера — "rtp": {"ip": "<адрес тестера, доступный для MM>"}.
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+profile = 1
+
+# 1. Плечо A: offer тестера
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "dtls", transport = "UDP/TLS/RTP/SAVP")
+log("offer тестера плеча A:", rtp_a.sdp)
+resp_a = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+log("ChannelAdd плеча A:", resp_a.reply_code)
+
+# 2. Если MM всё же создал канал — убираем его
+if resp_a.reply_code == RC_SUCCESS {
+    resp = ChannelDestroy(SESSION_ID, resp_a.channel_id)
+}
+
+# 3. Проверка: offer должен быть отклонён с RC_INVALID_SDP
+if resp_a.reply_code != RC_INVALID_SDP {
+    fail("ChannelAdd плеча A: ожидался RC_INVALID_SDP, получен", resp_a.reply_code)
+} else {
+    log("ОК отказ UDP/TLS/RTP/SAVP при disabled")
+}
