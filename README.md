@@ -31,6 +31,8 @@
   - [Готовые примеры](#готовые-примеры)
   - [Сценарии SRTP по медиапрофилю](#сценарии-srtp-по-медиапрофилю)
   - [Сценарии SRTP по медиапрофилю: API v2](#сценарии-srtp-по-медиапрофилю-api-v2)
+  - [Сценарии a=creq / a=csup (RFC 5939)](#сценарии-acreq--acsup-rfc-5939)
+  - [Сценарии разбора a=crypto (RFC 4568)](#сценарии-разбора-acrypto-rfc-4568)
   - [Ограничения языка](#ограничения-языка)
 - [Разработка](#разработка)
 
@@ -518,6 +520,7 @@ log("принято:", st.received_packets, "потеряно:", st.lost_packets
 | `transport` | профиль m-строки своего SDP: `"RTP/AVP"` (по умолчанию в своём offer), `"RTP/SAVP"`, `"UDP/TLS/RTP/SAVP"` (а также `RTP/AVPF`, `RTP/SAVPF`, `UDP/TLS/RTP/SAVPF`). Атрибуты от него не зависят: `transport = "RTP/SAVP"` без `srtp` даёт SAVP без `a=crypto` (для негативной проверки). С `offer` заменяет профиль из offer (проверка отказа MM при несовпадении профиля) |
 | `capneg` | `true` — свой offer по RFC 5939 (только при `srtp` и своём offer `RTP/AVP`): основная конфигурация `RTP/AVP` без крипто, SRTP — в `a=tcap:1 RTP/SAVP` (`sdes`) или `a=tcap:1 UDP/TLS/RTP/SAVP` (`dtls`), крипто — в `a=acap`, `a=pcfg:1 t=1 a=1` (`sdes`) или `a=1,2` (`dtls`: `fingerprint` и `setup`). Ответ MM `RTP/SAVP`/`UDP/TLS/RTP/SAVP` + `a=acfg` — поток SRTP, ответ `RTP/AVP` без крипто — открытый |
 | `creq`, `session_creq` | только с `capneg = true`: строка `a=creq:<значение>` (RFC 5939 §3.3.2) в аудио-секции или на уровне сессии своего offer, значение как есть (`"cap-v0"`, `"cap-v0,foo"`, `""` — для негативных проверок) |
+| `crypto_key_params`, `crypto_first` | только для своего offer с `srtp = "sdes"` (без `offer` и `capneg`): `crypto_key_params` дописывается после своего ключа как есть — lifetime и MKI (RFC 4568 §6.1: `"\|2^31"`, `"\|2^20\|1:4"`) или параметр сеанса (`" KDR=1"`); `crypto_first` — значение `a=crypto` (после `a=crypto:`), печатаемое как есть перед своей строкой. Для проверок разбора `a=crypto` в MM |
 | `answer_mangle` | только с `offer`: намеренно испортить ответ для негативных проверок MM. `"crypto_wrong_tag"` (с `srtp = "sdes"`) — одна `a=crypto` с тегом, которого нет в offer (наибольший тег offer + 1); `"crypto_two"` (с `srtp = "sdes"`) — две `a=crypto` (вторая — с другим тегом из offer и другим ключом); `"no_fingerprint"` (с `srtp = "dtls"`) — без `a=fingerprint`, `a=setup` остаётся; `"no_setup"` (с `srtp = "dtls"`) — без `a=setup`; `"fingerprint_wrong"` (с `srtp = "dtls"`) — `a=fingerprint` не совпадает со своим сертификатом (первая цифра изменена; хэндшейк идёт настоящим сертификатом — проверка, что MSR отвергает пира). Для offer RFC 5939 (с `srtp`): `"acfg_wrong_cfg"` — `a=acfg` с номером `a=pcfg`, которого нет в offer (наибольший + 1); `"acfg_wrong_acap"` — последний номер `a=acap` в `a=acfg` заменён несуществующим (наибольший + 1); `"acfg_missing"` — ответ на выбранную конфигурацию без `a=acfg`; `"acfg_two"` — две строки `a=acfg`. `RTP/AVP` с валидным `a=acfg` — `transport = "RTP/AVP"` без порчи. Ответ с `a=setup:actpass` — `dtls_setup = "actpass"`, открытый ответ на SRTP-offer — `offer` без `srtp` |
 
 Вместо параметров можно передать готовый SDP: `rtp_open(sdp_offer)` — берутся адрес и порт из него.
@@ -784,6 +787,18 @@ cp -r editors/vscode/* ~/.vscode/extensions/nikita.tester-script-0.1.0/
 - `a=creq` в ответе MM нет никогда; re-INVITE с тем же offer — снова ровно одна `a=csup`.
 
 Запуск: `./tester -p config/config.json -s scripts/srtp_creq/<файл>`.
+
+### Сценарии разбора a=crypto (RFC 4568)
+
+`scripts/srtp_crypto/` — плечо A, тестер offerer RTP/SAVP, профиль 3 (`mandatory`, `sdes`); строка `a=crypto` своего offer меняется опциями `crypto_key_params` и `crypto_first`.
+
+- Принимаются (SRTP в обе стороны): lifetime `|2^31` и `|1048576` — MM передаёт в MSR только ключ; необязательный параметр сеанса `-FOO=1` (RFC 4568 §6.3.7).
+- Пропускаются, MM берёт следующую строку (RFC 4568 §5.1.2): перед своей стоит строка с MKI (`|2^20|1:4`), с ключом не той длины или с `KDR=1`. Если MM взял бы её, тестер не расшифровал бы поток MM (ключи разные).
+- Отказ `RC_INVALID_SDP` (`*_refused`, запуск с `--continue-on-error`): единственная строка с MKI, с lifetime `2^49` (больше максимума 2^48), с двумя ключами через `;`, с `KDR=1`.
+
+MKI и несколько ключей не поддержаны: pjmedia передаёт в libsrtp один мастер-ключ без MKI.
+
+Запуск: `./tester -p config/config.json -s scripts/srtp_crypto/<файл>`.
 
 ### Ограничения языка
 

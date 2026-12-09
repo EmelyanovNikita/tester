@@ -183,9 +183,9 @@ func TestParseCrypto(t *testing.T) {
 	audio, _ := desc.Audio()
 
 	want := []CryptoLine{
-		{1, "AES_CM_128_HMAC_SHA1_80", "WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz"},
-		{2, "AES_CM_128_HMAC_SHA1_32", "NzB4d1BINUAvLEw6UzF3WSJ+PSdFcGdUJShpX1Zj"},
-		{3, "AES_256_CM_HMAC_SHA1_80", "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2"},
+		{1, "AES_CM_128_HMAC_SHA1_80", "WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz", ""},
+		{2, "AES_CM_128_HMAC_SHA1_32", "NzB4d1BINUAvLEw6UzF3WSJ+PSdFcGdUJShpX1Zj", ""},
+		{3, "AES_256_CM_HMAC_SHA1_80", "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2", ""},
 	}
 
 	if len(audio.Crypto) != len(want) {
@@ -229,7 +229,7 @@ func TestOfferWithCrypto(t *testing.T) {
 		Port:   20000,
 		PTime:  20,
 		Codecs: []PayloadCodec{{PayloadType: 8, Codec: Codec{"PCMA", 8000, 1}}, {PayloadType: 101, Codec: Codec{"telephone-event", 8000, 1}, Fmtp: "0-16"}},
-		Crypto: []CryptoLine{{1, "AES_CM_128_HMAC_SHA1_80", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd"}},
+		Crypto: []CryptoLine{{1, "AES_CM_128_HMAC_SHA1_80", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd", ""}},
 	}
 
 	text := offer.String()

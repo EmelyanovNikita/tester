@@ -122,6 +122,10 @@ type OpenOptions struct {
 	// SessionCReq и CReq — строки a=creq своего offer (RFC 5939 §3.3.2) уровня сессии и аудио, значения как есть
 	SessionCReq []string
 	CReq        []string
+	// CryptoKeyParams — lifetime и MKI после своего ключа в своём offer при SRTP "sdes" (sdp.CryptoLine.KeyParams);
+	// CryptoFirst — строки a=crypto как есть перед своей (sdp.Offer.CryptoFirst). Только без AnswerTo и CapNeg
+	CryptoKeyParams string
+	CryptoFirst     []string
 }
 
 var sessionCounter atomic.Uint64
@@ -219,7 +223,7 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 		}
 
 		// при своём offer — строка с тегом 1, при ответе — тег выбранной строки из offer (или испорченный)
-		cryptoList = []sdp.CryptoLine{{Tag: sdesTag, Suite: SRTPSuite, KeyB64: srtpKey}}
+		cryptoList = []sdp.CryptoLine{{Tag: sdesTag, Suite: SRTPSuite, KeyB64: srtpKey, KeyParams: opts.CryptoKeyParams}}
 
 		if answerTo != nil {
 			if cryptoList, err = sdesAnswerLines(answerTo, srtpKey, opts.AnswerMangle); err != nil {
@@ -316,6 +320,7 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 
 		offer.Transport = transport
 		offer.Crypto = cryptoList
+		offer.CryptoFirst = opts.CryptoFirst
 
 		if dtlsS != nil {
 			// a=crypto в DTLS-SDP не кладём: MM при наличии a=crypto выбирает SDES (а при UDP/TLS/RTP/SAVP отказывает)
@@ -354,6 +359,10 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 // checkCapNeg проверяет параметры своего offer RFC 5939: CapNeg — только при SRTP в своём offer RTP/AVP,
 // a=creq — только в offer RFC 5939
 func checkCapNeg(opts OpenOptions) error {
+	if (opts.CryptoKeyParams != "" || len(opts.CryptoFirst) > 0) && (opts.SRTP != SRTPModeSDES || opts.AnswerTo != "" || opts.CapNeg) {
+		return errors.New("rtp: crypto_key_params и crypto_first задаются только для своего offer с srtp = \"sdes\" без capneg")
+	}
+
 	if (len(opts.CReq) > 0 || len(opts.SessionCReq) > 0) && !opts.CapNeg {
 		return errors.New("rtp: creq и session_creq задаются только вместе с capneg = true")
 	}

@@ -30,7 +30,7 @@ type rtpSpec struct {
 var rtpSpecs = map[string]rtpSpec{
 	"rtp_open": {
 		minArgs: 0, maxArgs: 1,
-		options: []string{"ip", "port", "codecs", "ptime", "dtmf_pt", "srtp", "dtls_setup", "offer", "transport", "answer_mangle", "capneg", "creq", "session_creq"},
+		options: []string{"ip", "port", "codecs", "ptime", "dtmf_pt", "srtp", "dtls_setup", "offer", "transport", "answer_mangle", "capneg", "creq", "session_creq", "crypto_key_params", "crypto_first"},
 		usage:   "rtp = rtp_open(srtp = \"sdes\", capneg = true, creq = \"cap-v0\", session_creq = \"cap-v0\")  или  rtp = rtp_open()  или  rtp = rtp_open(sdp_offer)  или  rtp = rtp_open(codecs = \"PCMA,telephone-event\", ptime = 20, srtp = \"sdes\" | \"dtls\", dtls_setup = \"actpass\", transport = \"RTP/SAVP\")  или  rtp = rtp_open(srtp = \"sdes\" | \"dtls\", offer = offer_2, answer_mangle = \"crypto_two\" | \"acfg_wrong_cfg\" | ...)",
 	},
 	"rtp_start": {
@@ -567,6 +567,15 @@ func openOptionsFrom(options map[string]string) (rtp.OpenOptions, error) {
 
 	if v, ok := options["session_creq"]; ok {
 		opts.SessionCReq = []string{v}
+	}
+
+	// lifetime/MKI после своего ключа и лишняя строка a=crypto перед своей — проверки разбора a=crypto в MM
+	if v, ok := options["crypto_key_params"]; ok {
+		opts.CryptoKeyParams = v
+	}
+
+	if v, ok := options["crypto_first"]; ok {
+		opts.CryptoFirst = []string{v}
 	}
 
 	if v, ok := options["dtls_setup"]; ok {

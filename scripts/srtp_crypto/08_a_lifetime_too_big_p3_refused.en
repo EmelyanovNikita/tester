@@ -1,0 +1,32 @@
+# Разбор a=crypto в MM (RFC 4568 §6.1, §6.3, §5.1.2), плечо A, медиапрофиль 3 (srtp mandatory, sdes).
+#   Offer тестера: lifetime 2^49 больше максимума 2^48 — строка недействительна (RFC 4568 §6.1), других нет.
+# Ожидается: ChannelAdd плеча A — RC_INVALID_SDP (create-port в MSR не уходит).
+#
+# Запуск ТОЛЬКО с --continue-on-error (иначе сценарий остановится на ожидаемой ошибке):
+#   ./tester -p config/config.json --continue-on-error -s scripts/srtp_crypto/08_a_lifetime_too_big_p3_refused.en
+# Код возврата тестера будет 1, в итоге «команд с ошибками: 1» — это ожидаемый отказ MM.
+# Успех — строка «ОК ...» в выводе и нет строк fail; иная ошибка или второй сбой — провал.
+#
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# В config.json тестера — "rtp": {"ip": "<адрес тестера, доступный для MM>"}.
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+
+profile = 3
+
+# 1. Плечо A: offer тестера
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "sdes", transport = "RTP/SAVP", crypto_key_params = "|2^49")
+log("offer тестера плеча A:", rtp_a.sdp)
+resp_a = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+log("ChannelAdd плеча A:", resp_a.reply_code)
+
+# 2. Если MM всё же создал канал — убираем его
+if resp_a.reply_code == RC_SUCCESS {
+    resp = ChannelDestroy(SESSION_ID, resp_a.channel_id)
+}
+
+# 3. Проверка: offer должен быть отклонён с RC_INVALID_SDP
+if resp_a.reply_code != RC_INVALID_SDP {
+    fail("ChannelAdd плеча A: ожидался RC_INVALID_SDP, получен", resp_a.reply_code)
+} else {
+    log("ОК 08_a_lifetime_too_big_p3_refused.en")
+}

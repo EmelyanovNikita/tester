@@ -63,6 +63,9 @@ type CryptoLine struct {
 	Tag    int
 	Suite  string // например AES_CM_128_HMAC_SHA1_80
 	KeyB64 string // мастер-ключ и соль в base64, без lifetime и MKI
+	// KeyParams — дописывается после ключа как есть: lifetime и MKI (RFC 4568 §6.1), например "|2^31" или
+	// "|2^20|1:4"; пусто — только ключ. Только для своего offer (проверки разбора a=crypto в MM)
+	KeyParams string
 }
 
 // Description — разобранный SDP
@@ -500,6 +503,9 @@ type Offer struct {
 	Transport string
 	// Crypto — строки a=crypto для SDES (в порядке вывода)
 	Crypto []CryptoLine
+	// CryptoFirst — значения a=crypto (после "a=crypto:"), печатаемые как есть перед Crypto: строки, которые
+	// MM должен пропустить (RFC 4568 §5.1.2)
+	CryptoFirst []string
 	// FingerprintAlgo и Fingerprint — a=fingerprint:<algo> <hex> для DTLS-SRTP (RFC 8122); пусто — строки нет.
 	// Setup — a=setup:<роль> (actpass, active, passive); пусто — строки нет. Печатается и без fingerprint:
 	// так тестер собирает заведомо неверный DTLS-ответ
@@ -579,8 +585,12 @@ func (offer Offer) String() string {
 
 // writeCrypto печатает a=crypto, a=fingerprint и a=setup основной конфигурации
 func (offer Offer) writeCrypto(b *strings.Builder) {
+	for _, v := range offer.CryptoFirst {
+		fmt.Fprintf(b, "a=crypto:%s\r\n", v)
+	}
+
 	for _, c := range offer.Crypto {
-		fmt.Fprintf(b, "a=crypto:%d %s inline:%s\r\n", c.Tag, c.Suite, c.KeyB64)
+		fmt.Fprintf(b, "a=crypto:%d %s inline:%s%s\r\n", c.Tag, c.Suite, c.KeyB64, c.KeyParams)
 	}
 
 	if offer.Fingerprint != "" {
@@ -601,7 +611,7 @@ func (offer Offer) writeCapNeg(b *strings.Builder) {
 	)
 
 	for _, c := range offer.Crypto {
-		attrs = append(attrs, fmt.Sprintf("crypto:%d %s inline:%s", c.Tag, c.Suite, c.KeyB64))
+		attrs = append(attrs, fmt.Sprintf("crypto:%d %s inline:%s%s", c.Tag, c.Suite, c.KeyB64, c.KeyParams))
 	}
 
 	if offer.Fingerprint != "" || offer.Setup != "" {
