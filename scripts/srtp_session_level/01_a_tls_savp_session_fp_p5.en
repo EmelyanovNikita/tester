@@ -1,0 +1,101 @@
+# Атрибуты на уровне сессии (п. 8 аудита): RFC 8866 §5 — значение уровня сессии действует для всех m=, где нет своего.
+#   Плечо A: offer UDP/TLS/RTP/SAVP, a=fingerprint и a=setup:actpass только на уровне сессии (RFC 8122 §5, RFC 4145 §4).
+# Медиапрофиль MM: media_profile_id = 5 (srtp mandatory, dtls).
+# Ожидается: оба плеча DTLS-SRTP, MM (MSR) берёт fingerprint/setup с уровня сессии.
+#
+# Один звонок:       ./tester -p config/config.json -s scripts/srtp_session_level/01_a_tls_savp_session_fp_p5.en
+# Успех — код возврата 0 и строка «ОК ...»; любая проверка fail — провал.
+#
+# Нужен тестовый конфиг MM с медиапрофилями 1-5 на MSR_1 (README, «Сценарии SRTP по медиапрофилю»).
+# В config.json тестера — "rtp": {"ip": "<адрес тестера, доступный для MM>"}.
+# Парсер .en не понимает комментарии в конце строки: только целые строки с #.
+hold_seconds = 5
+profile = 5
+
+# 1. Плечо A: offerer
+rtp_a = rtp_open(codecs = "PCMA,PCMU", ptime = 20, srtp = "dtls", transport = "UDP/TLS/RTP/SAVP", dtls_session_level = true)
+log("offer тестера плеча A:", rtp_a.sdp)
+resp = ChannelAdd(SESSION_ID, 0, 0, true, rtp_a.sdp, profile, "")
+
+channel_id_1 = resp.channel_id
+context_id = resp.context_id
+answer_1 = resp.sdp_answer
+log("ответ MM плеча A:", answer_1)
+
+# 2. Плечо B: тоже offerer в тот же контекст
+rtp_b = rtp_open(codecs = "PCMA,telephone-event", dtmf_pt = 96, srtp = "dtls", transport = "UDP/TLS/RTP/SAVP")
+resp = ChannelAdd(SESSION_ID, context_id, 0, true, rtp_b.sdp, profile, "")
+
+channel_id_2 = resp.channel_id
+answer_2 = resp.sdp_answer
+
+# 3. Обновляем оба канала
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_2, false, "", profile, "")
+resp = ChannelAdd(SESSION_ID, context_id, channel_id_1, false, "", profile, "")
+
+# 5. Разговор
+rtp_start(rtp_a, answer_1, tone = 440)
+rtp_start(rtp_b, answer_2, tone = 1000)
+
+sleep(hold_seconds)
+
+# 6. Итоги
+st_a = rtp_stop(rtp_a)
+st_b = rtp_stop(rtp_b)
+log("A: кодек", st_a.codec, "SRTP", st_a.srtp, "ключи", st_a.srtp_keying, "роль DTLS", st_a.dtls_role, "ошибка DTLS", st_a.dtls_error, "отправлено", st_a.sent_packets, "принято", st_a.received_packets, "расшифровано", st_a.srtp_received_packets, "не расшифровано", st_a.srtp_failed_packets, "потеряно", st_a.lost_packets)
+log("B: кодек", st_b.codec, "SRTP", st_b.srtp, "ключи", st_b.srtp_keying, "роль DTLS", st_b.dtls_role, "ошибка DTLS", st_b.dtls_error, "отправлено", st_b.sent_packets, "принято", st_b.received_packets, "расшифровано", st_b.srtp_received_packets, "не расшифровано", st_b.srtp_failed_packets, "потеряно", st_b.lost_packets)
+
+# 7. Завершаем звонок (до проверок, чтобы каналы убирались и у проваленного звонка)
+resp = ChannelDestroy(SESSION_ID, channel_id_2)
+resp = ChannelDestroy(SESSION_ID, channel_id_1)
+
+# 8. Проверки
+if st_a.srtp_keying != "dtls" {
+    fail("плечо A: ключи не dtls:", st_a.srtp_keying)
+}
+
+if st_a.dtls_role != "server" {
+    fail("плечо A: роль DTLS не server:", st_a.dtls_role)
+}
+
+if st_a.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("плечо A пошло не в SRTP:", st_a.srtp, st_a.dtls_error)
+}
+
+if st_a.srtp_received_packets < 20 {
+    fail("A: мало расшифровано от MM:", st_a.srtp_received_packets)
+}
+
+if st_a.srtp_failed_packets > 0 {
+    fail("A: не расшифровались пакеты:", st_a.srtp_failed_packets)
+}
+
+if st_a.lost_packets > 5 {
+    fail("A: потеряно пакетов:", st_a.lost_packets)
+}
+
+if st_b.srtp_keying != "dtls" {
+    fail("плечо B: ключи не dtls:", st_b.srtp_keying)
+}
+
+if st_b.dtls_role != "server" {
+    fail("плечо B: роль DTLS не server:", st_b.dtls_role)
+}
+
+if st_b.srtp != "AES_CM_128_HMAC_SHA1_80" {
+    fail("плечо B пошло не в SRTP:", st_b.srtp, st_b.dtls_error)
+}
+
+if st_b.srtp_received_packets < 20 {
+    fail("B: мало расшифровано от MM:", st_b.srtp_received_packets)
+}
+
+if st_b.srtp_failed_packets > 0 {
+    fail("B: не расшифровались пакеты:", st_b.srtp_failed_packets)
+}
+
+if st_b.lost_packets > 5 {
+    fail("B: потеряно пакетов:", st_b.lost_packets)
+}
+
+log("ОК 01_a_tls_savp_session_fp_p5.en")

@@ -126,6 +126,10 @@ type OpenOptions struct {
 	// CryptoFirst — строки a=crypto как есть перед своей (sdp.Offer.CryptoFirst). Только без AnswerTo и CapNeg
 	CryptoKeyParams string
 	CryptoFirst     []string
+	// DTLSSessionLevel — свои a=fingerprint и a=setup на уровне сессии (sdp.Offer.DTLSSessionLevel), только при
+	// SRTP "dtls"; ACapSessionLevel — a=acap своего offer RFC 5939 на уровне сессии, только с CapNeg
+	DTLSSessionLevel bool
+	ACapSessionLevel bool
 }
 
 var sessionCounter atomic.Uint64
@@ -321,6 +325,8 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 		offer.Transport = transport
 		offer.Crypto = cryptoList
 		offer.CryptoFirst = opts.CryptoFirst
+		offer.DTLSSessionLevel = opts.DTLSSessionLevel
+		offer.ACapSessionLevel = opts.ACapSessionLevel
 
 		if dtlsS != nil {
 			// a=crypto в DTLS-SDP не кладём: MM при наличии a=crypto выбирает SDES (а при UDP/TLS/RTP/SAVP отказывает)
@@ -361,6 +367,14 @@ func (f *Factory) Open(opts OpenOptions) (*Session, error) {
 func checkCapNeg(opts OpenOptions) error {
 	if (opts.CryptoKeyParams != "" || len(opts.CryptoFirst) > 0) && (opts.SRTP != SRTPModeSDES || opts.AnswerTo != "" || opts.CapNeg) {
 		return errors.New("rtp: crypto_key_params и crypto_first задаются только для своего offer с srtp = \"sdes\" без capneg")
+	}
+
+	if opts.DTLSSessionLevel && opts.SRTP != SRTPModeDTLS {
+		return errors.New("rtp: dtls_session_level задаётся только вместе с srtp = \"dtls\"")
+	}
+
+	if opts.ACapSessionLevel && !opts.CapNeg {
+		return errors.New("rtp: acap_session_level задаётся только вместе с capneg = true")
 	}
 
 	if (len(opts.CReq) > 0 || len(opts.SessionCReq) > 0) && !opts.CapNeg {

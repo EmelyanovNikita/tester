@@ -520,6 +520,11 @@ type Offer struct {
 	// SessionCReq и CReq — значения a=creq (RFC 5939 §3.3.2) уровня сессии и аудио, по строке на каждое, как есть
 	SessionCReq []string
 	CReq        []string
+	// DTLSSessionLevel — a=fingerprint и a=setup на уровне сессии (до m=), а не в аудио (RFC 8122 §5, RFC 4145 §4);
+	// в offer RFC 5939 они тогда не уходят в a=acap: a=pcfg:1 t=1 — как в примере RFC 5763 §7.1
+	DTLSSessionLevel bool
+	// ACapSessionLevel — a=acap offer RFC 5939 на уровне сессии, a=pcfg аудио ссылается на них (RFC 5939 §3.4.1)
+	ACapSessionLevel bool
 }
 
 // String собирает SDP в формате с CRLF
@@ -539,6 +544,15 @@ func (offer Offer) String() string {
 
 	for _, creq := range offer.SessionCReq {
 		fmt.Fprintf(&b, "a=creq:%s\r\n", creq)
+	}
+
+	if offer.DTLSSessionLevel {
+		offer.writeDTLS(&b)
+	}
+
+	if offer.CapTransport != "" && offer.ACapSessionLevel {
+		attrs, _ := offer.capAttrs()
+		writeACaps(&b, attrs)
 	}
 
 	transport := offer.Transport
@@ -593,6 +607,13 @@ func (offer Offer) writeCrypto(b *strings.Builder) {
 		fmt.Fprintf(b, "a=crypto:%d %s inline:%s%s\r\n", c.Tag, c.Suite, c.KeyB64, c.KeyParams)
 	}
 
+	if !offer.DTLSSessionLevel {
+		offer.writeDTLS(b)
+	}
+}
+
+// writeDTLS печатает a=fingerprint и a=setup (в аудио или на уровне сессии — решает вызывающий)
+func (offer Offer) writeDTLS(b *strings.Builder) {
 	if offer.Fingerprint != "" {
 		fmt.Fprintf(b, "a=fingerprint:%s %s\r\n", offer.FingerprintAlgo, offer.Fingerprint)
 	}
@@ -602,9 +623,9 @@ func (offer Offer) writeCrypto(b *strings.Builder) {
 	}
 }
 
-// writeCapNeg печатает offer RFC 5939: a=tcap:1 <CapTransport>, крипто — в a=acap:1..N, одна a=pcfg:1 t=1:
-// SDES — альтернативы a=1|2|..., DTLS — a=fingerprint и a=setup вместе (a=1,2)
-func (offer Offer) writeCapNeg(b *strings.Builder) {
+// capAttrs — значения a=acap offer RFC 5939 (по порядку номеров с 1) и разделитель номеров в a=pcfg:
+// "|" — альтернативы ключей SDES, "," — fingerprint и setup DTLS вместе
+func (offer Offer) capAttrs() ([]string, string) {
 	var (
 		attrs []string
 		sep   = "|"
@@ -614,7 +635,7 @@ func (offer Offer) writeCapNeg(b *strings.Builder) {
 		attrs = append(attrs, fmt.Sprintf("crypto:%d %s inline:%s%s", c.Tag, c.Suite, c.KeyB64, c.KeyParams))
 	}
 
-	if offer.Fingerprint != "" || offer.Setup != "" {
+	if !offer.DTLSSessionLevel && (offer.Fingerprint != "" || offer.Setup != "") {
 		sep = ","
 
 		if offer.Fingerprint != "" {
@@ -626,11 +647,29 @@ func (offer Offer) writeCapNeg(b *strings.Builder) {
 		}
 	}
 
-	fmt.Fprintf(b, "a=tcap:1 %s\r\n", offer.CapTransport)
+	return attrs, sep
+}
 
-	nums := make([]string, len(attrs))
+// writeACaps печатает a=acap:<i> <значение> с номерами с 1
+func writeACaps(b *strings.Builder, attrs []string) {
 	for i, attr := range attrs {
 		fmt.Fprintf(b, "a=acap:%d %s\r\n", i+1, attr)
+	}
+}
+
+// writeCapNeg печатает offer RFC 5939: a=tcap:1 <CapTransport>, крипто — в a=acap:1..N, одна a=pcfg:1 t=1:
+// SDES — альтернативы a=1|2|..., DTLS — a=fingerprint и a=setup вместе (a=1,2)
+func (offer Offer) writeCapNeg(b *strings.Builder) {
+	attrs, sep := offer.capAttrs()
+
+	fmt.Fprintf(b, "a=tcap:1 %s\r\n", offer.CapTransport)
+
+	if !offer.ACapSessionLevel {
+		writeACaps(b, attrs)
+	}
+
+	nums := make([]string, len(attrs))
+	for i := range attrs {
 		nums[i] = strconv.Itoa(i + 1)
 	}
 

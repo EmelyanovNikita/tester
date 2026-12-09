@@ -33,6 +33,7 @@
   - [Сценарии SRTP по медиапрофилю: API v2](#сценарии-srtp-по-медиапрофилю-api-v2)
   - [Сценарии a=creq / a=csup (RFC 5939)](#сценарии-acreq--acsup-rfc-5939)
   - [Сценарии разбора a=crypto (RFC 4568)](#сценарии-разбора-acrypto-rfc-4568)
+  - [Сценарии атрибутов уровня сессии](#сценарии-атрибутов-уровня-сессии)
   - [Ограничения языка](#ограничения-языка)
 - [Разработка](#разработка)
 
@@ -521,6 +522,7 @@ log("принято:", st.received_packets, "потеряно:", st.lost_packets
 | `capneg` | `true` — свой offer по RFC 5939 (только при `srtp` и своём offer `RTP/AVP`): основная конфигурация `RTP/AVP` без крипто, SRTP — в `a=tcap:1 RTP/SAVP` (`sdes`) или `a=tcap:1 UDP/TLS/RTP/SAVP` (`dtls`), крипто — в `a=acap`, `a=pcfg:1 t=1 a=1` (`sdes`) или `a=1,2` (`dtls`: `fingerprint` и `setup`). Ответ MM `RTP/SAVP`/`UDP/TLS/RTP/SAVP` + `a=acfg` — поток SRTP, ответ `RTP/AVP` без крипто — открытый |
 | `creq`, `session_creq` | только с `capneg = true`: строка `a=creq:<значение>` (RFC 5939 §3.3.2) в аудио-секции или на уровне сессии своего offer, значение как есть (`"cap-v0"`, `"cap-v0,foo"`, `""` — для негативных проверок) |
 | `crypto_key_params`, `crypto_first` | только для своего offer с `srtp = "sdes"` (без `offer` и `capneg`): `crypto_key_params` дописывается после своего ключа как есть — lifetime и MKI (RFC 4568 §6.1: `"\|2^31"`, `"\|2^20\|1:4"`) или параметр сеанса (`" KDR=1"`); `crypto_first` — значение `a=crypto` (после `a=crypto:`), печатаемое как есть перед своей строкой. Для проверок разбора `a=crypto` в MM |
+| `dtls_session_level`, `acap_session_level` | `true`/`false`. `dtls_session_level` (только с `srtp = "dtls"`, и в offer, и в ответе): свои `a=fingerprint` и `a=setup` на уровне сессии (до `m=`), в offer RFC 5939 они тогда не уходят в `a=acap` — `a=pcfg:1 t=1`, как в примере RFC 5763 §7.1. `acap_session_level` (только с `capneg = true`): `a=acap` на уровне сессии, `a=pcfg` аудио ссылается на них (RFC 5939 §3.4.1) |
 | `answer_mangle` | только с `offer`: намеренно испортить ответ для негативных проверок MM. `"crypto_wrong_tag"` (с `srtp = "sdes"`) — одна `a=crypto` с тегом, которого нет в offer (наибольший тег offer + 1); `"crypto_two"` (с `srtp = "sdes"`) — две `a=crypto` (вторая — с другим тегом из offer и другим ключом); `"no_fingerprint"` (с `srtp = "dtls"`) — без `a=fingerprint`, `a=setup` остаётся; `"no_setup"` (с `srtp = "dtls"`) — без `a=setup`; `"fingerprint_wrong"` (с `srtp = "dtls"`) — `a=fingerprint` не совпадает со своим сертификатом (первая цифра изменена; хэндшейк идёт настоящим сертификатом — проверка, что MSR отвергает пира). Для offer RFC 5939 (с `srtp`): `"acfg_wrong_cfg"` — `a=acfg` с номером `a=pcfg`, которого нет в offer (наибольший + 1); `"acfg_wrong_acap"` — последний номер `a=acap` в `a=acfg` заменён несуществующим (наибольший + 1); `"acfg_missing"` — ответ на выбранную конфигурацию без `a=acfg`; `"acfg_two"` — две строки `a=acfg`. `RTP/AVP` с валидным `a=acfg` — `transport = "RTP/AVP"` без порчи. Ответ с `a=setup:actpass` — `dtls_setup = "actpass"`, открытый ответ на SRTP-offer — `offer` без `srtp` |
 
 Вместо параметров можно передать готовый SDP: `rtp_open(sdp_offer)` — берутся адрес и порт из него.
@@ -799,6 +801,17 @@ cp -r editors/vscode/* ~/.vscode/extensions/nikita.tester-script-0.1.0/
 MKI и несколько ключей не поддержаны: pjmedia передаёт в libsrtp один мастер-ключ без MKI.
 
 Запуск: `./tester -p config/config.json -s scripts/srtp_crypto/<файл>`.
+
+### Сценарии атрибутов уровня сессии
+
+`scripts/srtp_session_level/` — `a=fingerprint`, `a=setup` и `a=acap` над `m=` (RFC 8866 §5: значение уровня сессии действует для всех `m=`, где нет своего; RFC 8122 §5, RFC 4145 §4, RFC 5939 §3.4.1). Все четыре — DTLS-SRTP, успех — код 0 и `ОК`:
+
+- `01` — плечо A, offer `UDP/TLS/RTP/SAVP`, fingerprint/setup только на уровне сессии (профиль 5);
+- `02` — плечо A, offer RFC 5939 как в примере RFC 5763 §7.1: `a=pcfg:1 t=1` без `a=acap`, fingerprint/setup на уровне сессии; ответ MM `a=acfg:1 t=1` (профиль 5);
+- `03` — плечо A, `a=acap` fingerprint/setup на уровне сессии, `a=pcfg:1 t=1 a=1,2` в аудио (профиль 5);
+- `04` — плечо B, ответ тестера на DTLS-offer MM с fingerprint/setup на уровне сессии (профиль 4).
+
+Запуск: `./tester -p config/config.json -s scripts/srtp_session_level/<файл>`.
 
 ### Ограничения языка
 

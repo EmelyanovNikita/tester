@@ -394,3 +394,37 @@ func TestCapNegOfferCReq(t *testing.T) {
 		t.Fatalf("csup/creq: %+v %+v %+v %+v", desc.SessionCSup, desc.SessionCReq, audio.CSup, audio.CReq)
 	}
 }
+
+// TestOfferSessionLevel проверяет a=fingerprint/a=setup и a=acap на уровне сессии (до m=)
+func TestOfferSessionLevel(t *testing.T) {
+	codecs := []PayloadCodec{{PayloadType: 8, Codec: Codec{Name: "PCMA", ClockRate: 8000}}}
+	session := func(text string) string { return text[:strings.Index(text, "m=audio")] }
+	media := func(text string) string { return text[strings.Index(text, "m=audio"):] }
+
+	// DTLS без RFC 5939: fingerprint и setup — только на уровне сессии
+	dtls := Offer{IP: "10.0.0.1", Port: 4000, Codecs: codecs, Transport: TransportTLSSAVP, FingerprintAlgo: "sha-256",
+		Fingerprint: "AA:BB", Setup: "actpass", DTLSSessionLevel: true}
+	text := dtls.String()
+
+	if !strings.Contains(session(text), "a=fingerprint:sha-256 AA:BB\r\na=setup:actpass\r\n") ||
+		strings.Contains(media(text), "a=fingerprint") || strings.Contains(media(text), "a=setup") {
+		t.Fatalf("fingerprint/setup не на уровне сессии:\n%s", text)
+	}
+
+	// RFC 5939 как в примере RFC 5763 §7.1: fingerprint/setup на уровне сессии, a=pcfg только с транспортом
+	dtls.Transport, dtls.CapTransport = "", TransportTLSSAVP
+	text = dtls.String()
+
+	if !strings.Contains(media(text), "a=pcfg:1 t=1\r\n") || strings.Contains(text, "a=acap") {
+		t.Fatalf("ожидался a=pcfg:1 t=1 без a=acap:\n%s", text)
+	}
+
+	// a=acap на уровне сессии, a=pcfg аудио ссылается на них
+	dtls.DTLSSessionLevel, dtls.ACapSessionLevel = false, true
+	text = dtls.String()
+
+	if !strings.Contains(session(text), "a=acap:1 fingerprint:sha-256 AA:BB\r\na=acap:2 setup:actpass\r\n") ||
+		strings.Contains(media(text), "a=acap") || !strings.Contains(media(text), "a=pcfg:1 t=1 a=1,2\r\n") {
+		t.Fatalf("a=acap не на уровне сессии:\n%s", text)
+	}
+}

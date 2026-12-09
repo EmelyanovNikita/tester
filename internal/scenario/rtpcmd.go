@@ -30,7 +30,7 @@ type rtpSpec struct {
 var rtpSpecs = map[string]rtpSpec{
 	"rtp_open": {
 		minArgs: 0, maxArgs: 1,
-		options: []string{"ip", "port", "codecs", "ptime", "dtmf_pt", "srtp", "dtls_setup", "offer", "transport", "answer_mangle", "capneg", "creq", "session_creq", "crypto_key_params", "crypto_first"},
+		options: []string{"ip", "port", "codecs", "ptime", "dtmf_pt", "srtp", "dtls_setup", "offer", "transport", "answer_mangle", "capneg", "creq", "session_creq", "crypto_key_params", "crypto_first", "dtls_session_level", "acap_session_level"},
 		usage:   "rtp = rtp_open(srtp = \"sdes\", capneg = true, creq = \"cap-v0\", session_creq = \"cap-v0\")  или  rtp = rtp_open()  или  rtp = rtp_open(sdp_offer)  или  rtp = rtp_open(codecs = \"PCMA,telephone-event\", ptime = 20, srtp = \"sdes\" | \"dtls\", dtls_setup = \"actpass\", transport = \"RTP/SAVP\")  или  rtp = rtp_open(srtp = \"sdes\" | \"dtls\", offer = offer_2, answer_mangle = \"crypto_two\" | \"acfg_wrong_cfg\" | ...)",
 	},
 	"rtp_start": {
@@ -576,6 +576,24 @@ func openOptionsFrom(options map[string]string) (rtp.OpenOptions, error) {
 
 	if v, ok := options["crypto_first"]; ok {
 		opts.CryptoFirst = []string{v}
+	}
+
+	// fingerprint/setup и a=acap на уровне сессии своего SDP (RFC 8122 §5, RFC 4145 §4, RFC 5939 §3.4.1)
+	for _, name := range []string{"dtls_session_level", "acap_session_level"} {
+		v, ok := options[name]
+		if !ok {
+			continue
+		}
+
+		if v != "true" && v != "false" {
+			return opts, fmt.Errorf("%s: ожидается true или false, получено %q", name, v)
+		}
+
+		if name == "dtls_session_level" {
+			opts.DTLSSessionLevel = v == "true"
+		} else {
+			opts.ACapSessionLevel = v == "true"
+		}
 	}
 
 	if v, ok := options["dtls_setup"]; ok {
